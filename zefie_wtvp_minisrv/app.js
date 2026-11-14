@@ -1477,7 +1477,12 @@ async function sendToClient(socket, headers_obj, data = null, throttle = 0) {
     if (isWebTVClient && minisrv_config.config.image_decoder && minisrv_config.config.image_decoder.enabled) {
         const contype_key = wtvshared.getCaseInsensitiveKey('content-type', headers_obj);
         if (contype_key) {
-            if (minisrv_config.config.image_decoder.image_formats && minisrv_config.config.image_decoder.image_formats.includes(headers_obj[contype_key].toLowerCase())) {            
+            const imgType = headers_obj[contype_key].toLowerCase();
+            const imgCaps = (socket.ssid && ssid_sessions[socket.ssid]) ? ssid_sessions[socket.ssid].capabilities : null;
+            // Clients that natively handle transparent PNG don't need PNGs converted
+            const clientHandlesPNG = imgType === 'image/png' && imgCaps && typeof imgCaps.get === 'function' &&
+                imgCaps.get('client-can-do-transparent-png') === true;
+            if (!clientHandlesPNG && minisrv_config.config.image_decoder.image_formats && minisrv_config.config.image_decoder.image_formats.includes(imgType)) {
                 const convertOpts = {
                     jpegQuality: minisrv_config.config.image_decoder.jpg_quality,
                     type: imageArtemisType,
@@ -1529,9 +1534,10 @@ async function sendToClient(socket, headers_obj, data = null, throttle = 0) {
 
     if (isWebTVClient && wtvAudioProxy && wtvAudioProxy.isEnabled()) {
         const contype_key = wtvshared.getCaseInsensitiveKey('content-type', headers_obj);
-        if (contype_key && wtvAudioProxy.shouldProxy(headers_obj[contype_key])) {
+        const clientCaps = (socket.ssid && ssid_sessions[socket.ssid]) ? ssid_sessions[socket.ssid].capabilities : null;
+        if (contype_key && wtvAudioProxy.shouldProxy(headers_obj[contype_key], clientCaps)) {
             try {
-                const transformResult = await wtvAudioProxy.transformIfNeeded(headers_obj, data);
+                const transformResult = await wtvAudioProxy.transformIfNeeded(headers_obj, data, clientCaps);
                 headers_obj = transformResult.headers;
                 data = transformResult.data;
                 content_length = Buffer.isBuffer(data) ? data.length : Buffer.byteLength(data || '');

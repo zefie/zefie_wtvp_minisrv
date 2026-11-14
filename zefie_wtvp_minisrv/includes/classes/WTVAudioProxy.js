@@ -47,10 +47,36 @@ class WTVAudioProxy {
         return contentType.split(';')[0].trim().toLowerCase();
     }
 
-    shouldProxy(contentType) {
+    // Maps content types to the client capability flags that indicate native playback support.
+    // MP3/WAV have no dedicated flag; only NXT builds are trusted to handle them as-is,
+    // everything else gets transcoded (bitrate reduction).
+    static NATIVE_CAPS = {
+        'audio/mpeg': ['client-is-nxt-rom'],
+        'audio/mp3': ['client-is-nxt-rom'],
+        'audio/wav': ['client-is-nxt-rom'],
+        'audio/x-wav': ['client-is-nxt-rom'],
+        'audio/ogg': ['client-has-vorbis', 'client-has-opus'],
+        'audio/flac': ['client-has-flac'],
+        'audio/x-flac': ['client-has-flac'],
+        'audio/aac': ['client-has-aac'],
+        'audio/mp4': ['client-has-aac'],
+        'audio/x-m4a': ['client-has-aac'],
+        'audio/x-ms-wma': ['client-has-wma']
+    };
+
+    clientSupportsNatively(normalizedType, capabilities) {
+        if (!capabilities || typeof capabilities.get !== 'function') return false;
+        const caps = WTVAudioProxy.NATIVE_CAPS[normalizedType];
+        if (!caps) return false;
+        // Ogg may hold Vorbis or Opus, so require every possible codec to be supported
+        return caps.every((c) => capabilities.get(c) === true);
+    }
+
+    shouldProxy(contentType, capabilities = null) {
         if (!this.isEnabled()) return false;
         const normalized = this.normalizeContentType(contentType);
-        return normalized && this.config.types.includes(normalized);
+        if (!normalized || !this.config.types.includes(normalized)) return false;
+        return !this.clientSupportsNatively(normalized, capabilities);
     }
 
     async inspectDuration(sourceData) {
@@ -129,8 +155,8 @@ class WTVAudioProxy {
         });
     }
 
-    async transformIfNeeded(headers, data) {
-        if (!headers || !this.shouldProxy(headers['Content-type'])) {
+    async transformIfNeeded(headers, data, capabilities = null) {
+        if (!headers || !this.shouldProxy(headers['Content-type'], capabilities)) {
             return { headers, data };
         }
 

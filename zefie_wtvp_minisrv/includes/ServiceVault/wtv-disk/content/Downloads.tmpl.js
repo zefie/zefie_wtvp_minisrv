@@ -71,6 +71,13 @@ V.90 Modem Firmware (Use common 56k technology)
 <i><b>WARNING: Use the following with caution</b></i>
 
 <ul>
+<table border=1 cellspacing=3 cellpadding=8>
+<tr>
+<td><a href="wtv-disk:/content/DownloadScreen.tmpl?diskmap=HackTVDiag&amp;group=HackTVDiag">Dealer Demo</a></td>
+<td><a href="wtv-disk:/content/DownloadScreen.tmpl?diskmap=HackTVDiag&amp;group=HackTVDiag&force=true">!</a></td>
+<td><a href="client:boota?partition=DIAGROM">Start Diags</a>
+</ul>
+<ul>
 <li><a href="wtv-disk:/get-group-data">View & Delete Groups</a></li>
 </ul>
 <h2>Home</h2>
