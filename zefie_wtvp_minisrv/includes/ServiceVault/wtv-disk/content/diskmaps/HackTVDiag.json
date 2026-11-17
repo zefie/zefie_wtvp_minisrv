@@ -1,5 +1,5 @@
 {
-  "MAME": {
+  "HackTVDiag": {
     "base": "file://Disk/Diag/",
     "location": "content/HackTVDiag/",
     "partition_size": 16777216,
@@ -7,7 +7,7 @@
     "execute_end": "client:boota?partition=DIAGROM&action=create&size=5242880&source=file://Disk/Diag/hacktv-diag-v5.o",
     "files": [
       {
-		"display": "Getting HackTV Diagnostics AppROM",
+		"display": "Getting HackTV Diag App",
         "file": "file://Disk/Diag/hacktv-diag-v5.o",
         "compress": false
       }
