@@ -15,9 +15,10 @@ if (!intro_seen && !request_headers.query.intro_seen) {
         gourl = "wtv-mail:/sendmail"
     if (request_headers.query.saveoff) delete request_headers.query.saveoff;
     session_data.deleteSessionData("usenet_draft");
-    session_data.deleteSessionData("usenet_draft_attachments");
     session_data.deleteSessionData("mail_draft");
-    session_data.deleteSessionData("mail_draft_attachments");
+    // attachments live in disposable (non-persisted) session data
+    session_data.delete("usenet_draft_attachments");
+    session_data.delete("mail_draft_attachments");
     if (request_headers.query.message_to) delete request_headers.query.message_to;
     if (request_headers.query.message_subject) delete request_headers.query.message_subject;
     if (request_headers.query.message_body) delete request_headers.query.message_body;
@@ -79,10 +80,21 @@ Location: ${gourl}`;
 
 
     let mail_draft_data = {};
-    let mail_draft_attachments = {};
+    // Attachments (snapshot/voicemail) are kept in disposable session data (session_data.get/set),
+    // so they survive navigating away from the compose page but are never written to disk.
+    const attachments_key = (wtvshared.parseBool(request_headers.query.discuss)) ? "usenet_draft_attachments" : "mail_draft_attachments";
+    const mail_draft_attachments = Object.assign({}, session_data.get(attachments_key) || {});
+    if (request_headers.query.snapping === "false") delete mail_draft_attachments.message_snapshot_data;
+    if (request_headers.query.gabbing === "false") delete mail_draft_attachments.message_voicemail_data;
+    if (request_headers.query.message_snapshot_data) mail_draft_attachments.message_snapshot_data = request_headers.query.message_snapshot_data;
+    if (request_headers.query.message_voicemail_data) mail_draft_attachments.message_voicemail_data = request_headers.query.message_voicemail_data;
+    if (mail_draft_attachments.message_snapshot_data || mail_draft_attachments.message_voicemail_data) session_data.set(attachments_key, mail_draft_attachments);
+    else session_data.delete(attachments_key);
+    message_snapshot_data = mail_draft_attachments.message_snapshot_data || null;
+    message_voicemail_data = mail_draft_attachments.message_voicemail_data || null;
+
     if (!wtvshared.parseBool(request_headers.query.discuss)) {
         mail_draft_data = session_data.getSessionData("mail_draft");
-        mail_draft_attachments = session_data.getSessionData("mail_draft_attachments") || {};
         if (mail_draft_data && !wtvshared.parseBool(request_headers.query.discuss)) {
             session_data.deleteSessionData("mail_draft");
             if (mail_draft_data.to_addr) to_addr = request_headers.query.message_to || mail_draft_data.to_addr;
@@ -94,7 +106,6 @@ Location: ${gourl}`;
         }
     } else {
         mail_draft_data = session_data.getSessionData("usenet_draft");
-        mail_draft_attachments = session_data.getSessionData("usenet_draft_attachments") || {};
         if (mail_draft_data && !wtvshared.parseBool(request_headers.query.discuss)) {
             session_data.deleteSessionData("usenet_draft");
             if (mail_draft_data.to_addr) to_addr = request_headers.query.message_to || mail_draft_data.to_addr;
@@ -107,13 +118,6 @@ Location: ${gourl}`;
 
     if (request_headers.query.togglesign === "true") no_signature = false;
     if (request_headers.query.togglesign === "false") no_signature = true;
-
-    if (mail_draft_attachments) {
-        if (mail_draft_attachments.message_snapshot_data) message_snapshot_data = mail_draft_attachments.message_snapshot_data;
-        else if (request_headers.query.message_snapshot_data) message_snapshot_data = request_headers.query.message_snapshot_data;
-        if (mail_draft_attachments.message_voicemail_data) message_voicemail_data = mail_draft_attachments.message_voicemail_data;
-        else if (request_headers.query.message_voicemail_data) message_voicemail_data = request_headers.query.message_voicemail_data;
-    }
 
     if (message_snapshot_data && request_headers.query.get_snap) {
         headers = `200 OK
@@ -250,7 +254,7 @@ Content-Type: audio/wav`;
                     } 
                     wtvnews.postToGroup(newsgroup, from_addr, msg_subject, msg_body, article, news_headers).then(() => {
                         session_data.deleteSessionData("usenet_draft");
-                        session_data.deleteSessionData("usenet_draft_attachments");
+                        session_data.delete("usenet_draft_attachments");
                         headers = `300 OK
 wtv-expire-all: wtv-news:/news?group=${newsgroup}
 wtv-expire-all wtv-mail:/sendmail
@@ -271,7 +275,7 @@ Location: wtv-news:/news?group=${newsgroup}`;
                         data = errpage[1];
                     } else {
                         session_data.deleteSessionData("mail_draft");
-                        session_data.deleteSessionData("mail_draft_attachments");
+                        session_data.delete("mail_draft_attachments");
                         headers = `300 OK
 wtv-expire-all: wtv-mail:/listmail
 wtv-expire-all: wtv-mail:/sendmail
@@ -298,28 +302,12 @@ wtv-expire-all: wtv-mail:/sendmail`;
 
             headers = `200 OK
 Content-type: text/html`;
-            mail_draft_data = session_data.getSessionData((newsgroup) ? "usenet_draft_attachments" : "mail_draft_attachments") || {};
-            if (request_headers.query.snapping === "false") {
-                headers += "\nwtv-expire-all: cache:snapshot.jpg";
-                if (mail_draft_data.message_snapshot_data) mail_draft_data.message_snapshot_data = null;
-                session_data.setSessionData((newsgroup) ? "usenet_draft_attachments" : "mail_draft_attachments", mail_draft_data);
-            }
-
-            if (request_headers.query.gabbing === "false") {
-                headers += "\nwtv-expire-all: cache:voicemail.wav";
-                if (mail_draft_data.message_voicemail_data) mail_draft_data.message_voicemail_data = null;
-                session_data.setSessionData((newsgroup) ? "usenet_draft_attachments" : "mail_draft_attachments", mail_draft_data);
-            }
-
-            if (request_headers.query.message_snapshot_data) {
-                mail_draft_data.message_snapshot_data = request_headers.query.message_snapshot_data
-                session_data.setSessionData((newsgroup) ? "usenet_draft_attachments" : "mail_draft_attachments", mail_draft_data);
-            }
-
-            if (request_headers.query.message_voicemail_data) {
-                mail_draft_data.message_voicemail_data = request_headers.query.message_voicemail_data
-                session_data.setSessionData((newsgroup) ? "usenet_draft_attachments" : "mail_draft_attachments", mail_draft_data);
-            }
+            // attachment add/remove from the form was already applied to disposable session data above
+            if (request_headers.query.snapping === "false") headers += "\nwtv-expire-all: cache:snapshot.jpg";
+            if (request_headers.query.gabbing === "false") headers += "\nwtv-expire-all: cache:voicemail.wav";
+            // a fresh capture is pending in the client's cache: render the file input so it gets submitted
+            const new_snapshot = (request_headers.query.snapping === "true");
+            const new_voicemail = (request_headers.query.gabbing === "true");
             let message_colors = null;
             if (no_signature) message_colors = session_data.mailstore.getSignatureColors(null, true);
             else message_colors = session_data.mailstore.getSignatureColors(session_data.getSessionData("subscriber_signature"), true);
@@ -667,7 +655,7 @@ USESTYLE NOARGS>
 <spacer type=vertical size=5>
 `;
 
-        if ((request_headers.query.snapping && request_headers.query.snapping !== 'false') || mail_draft_attachments.message_snapshot_data) {
+        if (new_snapshot || message_snapshot_data) {
             data += `<tr>
 <td absheight="10">
 <img src="ROMCache/Spacer.gif" width="1" height="10">
@@ -696,7 +684,8 @@ USESTYLE NOARGS>
 <img src="ROMCache/Spacer.gif" width="1" height="1">
 </td></tr><tr>
 <td colspan="2" absheight="15">`;
-            if (!mail_draft_attachments.message_snapshot_data) {
+            const snapshot_from_cache = (new_snapshot || !message_snapshot_data);
+            if (snapshot_from_cache) {
                 data += `<input type="file" device="video" name="message_snapshot_data" src="cache:snapshot.jpg" invisible="" width="75%" height="75%">
 <input type="hidden" name="message_snapshot_url" value="cache:snapshot.jpg">`;
             }
@@ -704,7 +693,7 @@ USESTYLE NOARGS>
             data += `
 </td></tr><tr>
 <td colspan="2" align="center">
-<img src="${(mail_draft_attachments.message_snapshot_data) ? 'wtv-mail:/sendmail?get_snap=true' : (request_headers.query.message_snapshot_url) ? request_headers.query.message_snapshot_url : 'cache:snapshot.jpg'}" width="380" height="290">
+<img src="${(!snapshot_from_cache) ? 'wtv-mail:/sendmail?get_snap=true&discuss=' + wtvshared.parseBool(request_headers.query.discuss) + '&t=' + Date.now() : 'cache:snapshot.jpg'}" width="380" height="290">
 </td></tr><tr>
 <td colspan="2" abswidth="386" absheight="10">
 </td></tr><tr>
@@ -731,7 +720,8 @@ USESTYLE NOARGS>
 </td></tr>`;
         }
 
-        if ((request_headers.query.gabbing && request_headers.query.gabbing !== 'false') || mail_draft_attachments.message_voicemail_data) {
+        if (new_voicemail || message_voicemail_data) {
+            const voicemail_from_cache = (new_voicemail || !message_voicemail_data);
             data += `<tr>
 <td absheight="10">
 <img src="ROMCache/Spacer.gif" width="1" height="10">
@@ -760,14 +750,12 @@ USESTYLE NOARGS>
 <img src="ROMCache/Spacer.gif" width="1" height="1">
 </td></tr><tr>
 <td colspan="2" absheight="15">
-<input type=file device=audio name=message_voicemail_data
-src="cache:voicemail.wav" rate=8000 invisible>
-${(!mail_draft_attachments.message_voicemail_data) ? '' : '<input type=hidden name=message_voicemail_url value="cache:voicemail.wav">'}
+${(voicemail_from_cache) ? '<input type=file device=audio name=message_voicemail_data src="cache:voicemail.wav" rate=8000 invisible>' : ''}
 </td></tr><tr>
 <td colspan="2" align="center">
 <table width=386 cellspacing=0 cellpadding=0>
 <td align=left valign=middle>
-<a href="${(mail_draft_attachments.message_voicemail_data) ? 'wtv-mail:/sendmail?get_gab=true&wtv-title=Voice%20Mail' : 'cache:voicemail.wav'}" id=focus><img src="ROMCache/FileSound.gif" align=absmiddle></a>&nbsp;&nbsp;Recording
+<a href="${(!voicemail_from_cache) ? 'wtv-mail:/sendmail?get_gab=true&discuss=' + wtvshared.parseBool(request_headers.query.discuss) + '&t=' + Date.now() + '&wtv-title=Voice%20Mail' : 'cache:voicemail.wav'}" id=focus><img src="ROMCache/FileSound.gif" align=absmiddle></a>&nbsp;&nbsp;Recording
 <td align=right valign=middle>
 <a href="javascript:ErasingMedia('gabbing')">
 &nbsp;Detach&nbsp;<img src="ROMCache/RemoveButton.gif" align=absmiddle height=25 width=25></a>

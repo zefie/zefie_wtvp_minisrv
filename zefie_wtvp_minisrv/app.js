@@ -663,47 +663,38 @@ function parseURLQueryIntoHeaders(request_headers, qraw, enable_multi_query) {
 function mergePostFormIntoQuery(request_headers, post_data_string) {
     let data;
     if (!post_data_string) return data;
+
+    // Decode a single urlencoded form value. Binary values (eg. <input type=file> uploads
+    // such as mail snapshots/voicemail) are not valid UTF-8, so decodeURIComponent throws;
+    // fall back to a raw byte Buffer so the rest of the form is still processed.
+    const decodeFormValue = function (raw) {
+        let decoded;
+        try {
+            decoded = wtvshared.unescape(raw);
+        } catch (e) {
+            return { data: raw, value: wtvshared.urlDecodeBytes(raw.replace(/\+/g, " ")) };
+        }
+        if (wtvshared.isASCII(decoded)) return { data: decoded, value: decoded };
+        return { data: decoded, value: wtvshared.urlDecodeBytes(decoded) };
+    };
+
+    const addValue = function (k, raw) {
+        const result = decodeFormValue(raw);
+        data = result.data;
+        if (request_headers.query[k]) {
+            if (!Array.isArray(request_headers.query[k])) request_headers.query[k] = [request_headers.query[k]];
+            request_headers.query[k].push(result.value);
+        } else {
+            request_headers.query[k] = result.value;
+        }
+    };
+
     // Historical: indexOf used as boolean (-1 truthy, 0 falsy)
     if (post_data_string.indexOf('=')) {
-        if (post_data_string.indexOf('&')) {
-            const qraw = post_data_string.split('&');
-            if (qraw.length) {
-                for (let i = 0; i < qraw.length; i++) {
-                    const qraw_split = qraw[i].split("=");
-                    if (qraw_split.length === 2) {
-                        const k = qraw_split[0];
-                        data = wtvshared.unescape(qraw[i].split("=")[1]);
-                        if (request_headers.query[k]) {
-                            if (typeof request_headers.query[k] === 'string') {
-                                const keyarray = [request_headers.query[k]];
-                                request_headers.query[k] = keyarray;
-                            }
-                            if (wtvshared.isASCII(data)) request_headers.query[k].push(data);
-                            else request_headers.query[k].push(wtvshared.urlDecodeBytes(wtvshared.unescape(qraw[i].split("=")[1])));
-                        } else {
-                            if (wtvshared.isASCII(data)) request_headers.query[k] = data;
-                            else request_headers.query[k] = wtvshared.urlDecodeBytes(wtvshared.unescape(qraw[i].split("=")[1]));
-                        }
-                    }
-                }
-            }
-        } else {
-            const qraw_split = post_data_string.split("=");
-            if (qraw_split.length === 2) {
-                const k = qraw_split[0];
-                data = wtvshared.unescape(qraw_split[1]);
-                if (request_headers.query[k]) {
-                    if (typeof request_headers.query[k] === 'string') {
-                        const keyarray = [request_headers.query[k]];
-                        request_headers.query[k] = keyarray;
-                    }
-                    if (wtvshared.isASCII(data)) request_headers.query[k].push(data);
-                    else request_headers.query[k].push(wtvshared.urlDecodeBytes(wtvshared.unescape(qraw_split[1])));
-                } else {
-                    if (wtvshared.isASCII(data)) request_headers.query[k] = data;
-                    else request_headers.query[k] = wtvshared.urlDecodeBytes(wtvshared.unescape(qraw_split[1]));
-                }
-            }
+        const pairs = (post_data_string.indexOf('&')) ? post_data_string.split('&') : [post_data_string];
+        for (let i = 0; i < pairs.length; i++) {
+            const qraw_split = pairs[i].split("=");
+            if (qraw_split.length === 2) addValue(qraw_split[0], qraw_split[1]);
         }
     }
     return data;
