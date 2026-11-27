@@ -195,7 +195,7 @@ function configureService(service_name, service_obj, initial = false) {
         if (overrides !== null) {
             if (typeof (overrides) === 'object') {
                 Object.keys(overrides).forEach(function (k) {
-                    if (k !== "exceptions") self[k] = overrides[k];
+                    if (k !== "exceptions" && k !== "session_data") self[k] = overrides[k];
                 });
             }
         }
@@ -789,6 +789,13 @@ async function processPath(socket, service_vault_file_path, request_headers = []
     if (privileged) {
         updateFromVM.push(["ssid_sessions", "ssid_sessions"]);             // global ssid_sessions object for privileged service scripts, such as wtv-setup, wtv-head-waiter, etc
         updateFromVM.push(["socket_sessions", "socket_sessions"]);         // global socket_sessions object for privileged service scripts, such as wtv-1800, etc
+    }
+
+    // Services with requires_caps (e.g. wtv-nxt) only answer clients that have those capabilities
+    if (!pc_services && !wtvshared.clientMeetsServiceCaps(service_name, contextObj.session_data)) {
+        const errpage = wtvshared.doErrorPage(403, null, "Client lacks capabilities required by " + service_name);
+        sendToClient(socket, errpage[0], errpage[1]);
+        return;
     }
 
     if (request_headers['User-Agent'] === "Artemis/0.0" && minisrv_config.config.enable_prealpha_workaround === true) {

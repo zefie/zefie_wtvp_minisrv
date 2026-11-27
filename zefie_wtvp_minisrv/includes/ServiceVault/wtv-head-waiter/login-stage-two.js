@@ -102,7 +102,7 @@ wtv-expire-all: client:closeallpanels
 		if (!limitedLogin && !limitedLoginRegistered) {
 			session_data.assignMailStore();
 			headers += "wtv-service: reset\n";
-			headers += wtvshared.getServiceString('all', { "exceptions": ["wtv-register"] });
+			headers += wtvshared.getServiceString('all', { "exceptions": ["wtv-register"], "session_data": session_data });
 			if (offline_user_list) headers += "wtv-offline-user-list: " + offline_user_list + "\n";
 			headers += `wtv-messenger-authorized: ${messenger_authorized}
 wtv-messenger-enable: ${messenger_enabled}

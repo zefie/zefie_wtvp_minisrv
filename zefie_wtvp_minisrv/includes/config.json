@@ -441,6 +441,20 @@
       "connections": 3,
       "flags": "0x00000004"
     },
+    "wtv-nxt": {
+      // wtv-nxt: NXT-only features. Only provisioned to (and only answers)
+      // clients whose capabilities include every entry in requires_caps.
+      "port": 1657,
+      "connections": 3,
+      "requires_caps": [ "client-is-nxt-rom" ],
+      // Xiph (Icecast) directory browser, wtv-nxt:/xiph
+      "xiph_yp_url": "https://dir.xiph.org/yp.xml",
+      "xiph_cache_minutes": 30, // how long to keep the parsed directory before refetching
+      "xiph_page_size": 25,
+      // Only streams whose server_type (MIME type, ignoring "; charset=...", case-insensitive)
+      // exactly matches one of these are listed. e.g. add "audio/ogg" / "application/ogg" for Vorbis.
+      "xiph_codec_whitelist": [ "audio/mpeg", "audio/mp3", "application/mp3", "mp3", "audio/aac", "audio/aacp", "application/aacp" ]
+    },
     "wtv-search": {
       "disabled": true,
       "port": 1695

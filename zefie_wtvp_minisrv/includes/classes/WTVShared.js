@@ -1372,6 +1372,20 @@ class WTVShared {
     }
 
     /**
+     * Check a service's "requires_caps" list against a client session.
+     * Services without requires_caps are available to everyone.
+     * @param {string} service Service name
+     * @param {object} session_data WTVClientSessionData (or null)
+     * @returns {boolean} true if the client may be given / use the service
+     */
+    clientMeetsServiceCaps(service, session_data = null) {
+        const svc = this.minisrv_config.services[service];
+        if (!svc || !Array.isArray(svc.requires_caps) || svc.requires_caps.length === 0) return true;
+        if (!session_data || typeof session_data.hasCap !== 'function') return false;
+        return svc.requires_caps.every((cap) => session_data.hasCap(cap) === true);
+    }
+
+    /**
      * Create a wtv-service string for WebTV Headers
      * @param {string} service A single service name, or the string "all"
      * @param {object} overrides An object of overrides, used to exclude certain services when service is "all"
@@ -1385,6 +1399,7 @@ class WTVShared {
             Object.keys(this.minisrv_config.services).sort().forEach((k) => {
                 if (!self.isConfiguredService(k)) return true;
                 if (self.minisrv_config.services[k].pc_services) return true;
+                if (!self.clientMeetsServiceCaps(k, overrides.session_data)) return true;
 
                 if (overrides.exceptions) {
                     Object.keys(overrides.exceptions).forEach((j) => {
