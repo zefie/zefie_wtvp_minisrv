@@ -156,7 +156,7 @@ Content-Type: audio/wav`;
                         attachment.content = new Buffer.from(message_snapshot_data).toString('base64');
                         attachment.is_base64 = true;
                     } else
-                        attachment.content = message_snapshot_data;
+                        { attachment.content = message_snapshot_data; attachment.is_base64 = false; }
 
                     attachments.push(attachment);
                 }
@@ -171,7 +171,7 @@ Content-Type: audio/wav`;
                         attachment.content = new Buffer.from(message_voicemail_data).toString('base64');
                         attachment.is_base64 = true;
                     } else
-                        attachment.content = message_voicemail_data;
+                        { attachment.content = message_voicemail_data; attachment.is_base64 = false; }
 
                     attachments.push(attachment);
                 }
@@ -300,8 +300,12 @@ wtv-expire-all: wtv-mail:/sendmail`;
             }
             } else {
 
+            // Never let the box cache the compose page: the draft (and attachments) live server-side and
+            // are saved by an autosubmit="onleave" POST whose response headers (wtv-expire-all) the box
+            // ignores, so a cached copy would come back stale (eg. missing a just-saved attachment).
             headers = `200 OK
-Content-type: text/html`;
+Content-type: text/html
+Expires: Wed, 09 Oct 1991 22:00:00 GMT`;
             // attachment add/remove from the form was already applied to disposable session data above
             if (request_headers.query.snapping === "false") headers += "\nwtv-expire-all: cache:snapshot.jpg";
             if (request_headers.query.gabbing === "false") headers += "\nwtv-expire-all: cache:voicemail.wav";
@@ -338,10 +342,10 @@ myURL="client:submitform?name=sendform&submitvalue="+desiredState+"&submitname=t
 location = myURL;
 location.reload();
 }
-function DoneSnapping() {	location = "client:submitform?name=sendform&submitname=snapping&submitvalue=true";
+function DoneSnapping() {	document.forms.sendform.elements.message_snapshot_data.disabled = false;
+location = "client:submitform?name=sendform&submitname=snapping&submitvalue=true";
 location.reload();	}
-function DoneGabbing() {	var myURL;
-myURL = "client:submitform?name=sendform&submitname=gabbing&submitvalue=cache%3Avoicemail.wav";
+function DoneGabbing() {	document.forms.sendform.elements.message_voicemail_data.disabled = false;
 location = "client:submitform?name=sendform&submitname=gabbing&submitvalue=true";
 location.reload();	}
 function clearDraft() {
@@ -684,12 +688,7 @@ USESTYLE NOARGS>
 <img src="ROMCache/Spacer.gif" width="1" height="1">
 </td></tr><tr>
 <td colspan="2" absheight="15">`;
-            const snapshot_from_cache = (new_snapshot || !message_snapshot_data);
-            if (snapshot_from_cache) {
-                data += `<input type="file" device="video" name="message_snapshot_data" src="cache:snapshot.jpg" invisible="" width="75%" height="75%">
-<input type="hidden" name="message_snapshot_url" value="cache:snapshot.jpg">`;
-            }
-
+            const snapshot_from_cache = !message_snapshot_data;
             data += `
 </td></tr><tr>
 <td colspan="2" align="center">
@@ -721,7 +720,7 @@ USESTYLE NOARGS>
         }
 
         if (new_voicemail || message_voicemail_data) {
-            const voicemail_from_cache = (new_voicemail || !message_voicemail_data);
+            const voicemail_from_cache = !message_voicemail_data;
             data += `<tr>
 <td absheight="10">
 <img src="ROMCache/Spacer.gif" width="1" height="10">
@@ -750,7 +749,6 @@ USESTYLE NOARGS>
 <img src="ROMCache/Spacer.gif" width="1" height="1">
 </td></tr><tr>
 <td colspan="2" absheight="15">
-${(voicemail_from_cache) ? '<input type=file device=audio name=message_voicemail_data src="cache:voicemail.wav" rate=8000 invisible>' : ''}
 </td></tr><tr>
 <td colspan="2" align="center">
 <table width=386 cellspacing=0 cellpadding=0>
@@ -774,7 +772,14 @@ ${(voicemail_from_cache) ? '<input type=file device=audio name=message_voicemail
 <img src="ROMCache/Spacer.gif" width="1" height="6">
 </td></tr>`;
         }
+        // Capture inputs: always present but disabled; DoneSnapping()/DoneGabbing() enable them so the
+        // capture is uploaded (and stored in session) right away. Kept in a 1x1 cell at the end of the
+        // form, since the box reserves layout space for a populated file input even when invisible.
         data += `
+<table cellspacing=0 cellpadding=0><tr><td abswidth=1 absheight=1>
+<input type=file device=video name=message_snapshot_data src="cache:snapshot.jpg" invisible disabled=true>
+<input type=file device=audio name=message_voicemail_data src="cache:voicemail.wav" rate=8000 invisible disabled=true>
+</td></tr></table>
 </form>
 </tbody>
 </table>

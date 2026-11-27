@@ -296,7 +296,8 @@ ${(message.subject) ? wtvshared.htmlEntitize(message.subject) : '(No subject)'}
                 if (Array.isArray(message.attachments)) {
                     message.attachments.forEach((v, k) => {
                         if (v) {                            
-                            switch (v['Content-Type']) {
+                            // attachments are stored as {mime, content} (current) or {'Content-Type', data} (legacy)
+                            switch (v['Content-Type'] || v.mime) {
                                 case "image/jpeg":
                                     data += `<img border=2 src="wtv-mail:/get-attachment?message_id=${messageid}&attachment_id=${k}&wtv-title=Video%20Snapshot" width="380" height="290"><br><br>`;
                                     break;

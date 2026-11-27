@@ -1186,7 +1186,7 @@ async function processURL(socket, request_headers, pc_services = false) {
                     data = mergePostFormIntoQuery(request_headers, post_data_string);
                 }
             } catch (e) {
-               
+                console.error(" # Failed to parse POST data for", request_headers.request_url, "(Content-Type:", request_headers['Content-Type'] || request_headers['Content-type'] || "none", ", length:", request_headers.post_data.sigBytes, "):", e.message);
             }
         }
         if ((!disallow_no_slash && shortURL.includes(":") && !shortURL.includes(":/"))) {

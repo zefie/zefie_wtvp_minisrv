@@ -9,12 +9,14 @@ else {
     if (!message) errpage = wtvshared.doErrorPage(400, "Invalid Message ID");
     else {
         if (!message.attachments) message.attachments = []; // backwards compat
-        if (attachment_id > message.attachments.length) errpage = wtvshared.doErrorPage(400, "Invalid Attachment ID");       
+        if (attachment_id < 0 || attachment_id >= message.attachments.length) errpage = wtvshared.doErrorPage(400, "Invalid Attachment ID");       
     }
 }
 
 if (!errpage) {
+    // attachments are stored as {mime, content} (current) or {'Content-Type', data} (legacy)
+    const attachment = message.attachments[attachment_id];
     headers = `200 OK
-Content-Type: ${message.attachments[attachment_id]['Content-Type']}`;
-    data = new Buffer.from(message.attachments[attachment_id]['data'], 'base64');
+Content-Type: ${attachment['Content-Type'] || attachment.mime}`;
+    data = new Buffer.from(attachment.data || attachment.content, (attachment.is_base64 === false) ? 'latin1' : 'base64');
 }
