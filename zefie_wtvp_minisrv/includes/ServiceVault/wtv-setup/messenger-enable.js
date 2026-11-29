@@ -1,14 +1,14 @@
 const minisrv_service_file = true;
 let justenabled, enablestatus;
 
-if (!session_data.getSessionData("messenger_enabled") === 1) {
+if (session_data.getSessionData("messenger_enabled") != 1) {
 	session_data.setSessionData("messenger_enabled", 1);
-	session_data.saveSessionData;
+	session_data.saveSessionData();
 	justenabled = "true";
 	enablestatus = "1";
 } else {
 	session_data.setSessionData("messenger_enabled", 0);
-	session_data.saveSessionData;
+	session_data.saveSessionData();
 	justenabled = "false"
 	enablestatus = "0"
 }
