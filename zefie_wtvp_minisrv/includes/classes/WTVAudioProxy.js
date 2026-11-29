@@ -64,19 +64,44 @@ class WTVAudioProxy {
         'audio/x-ms-wma': ['client-has-wma']
     };
 
-    clientSupportsNatively(normalizedType, capabilities) {
+    // Ogg is a container: the codec comes from the first (BOS) packet.
+    static OGG_CODEC_CAPS = [
+        { magic: Buffer.from('\x01vorbis', 'latin1'), caps: ['client-has-vorbis'] },
+        { magic: Buffer.from('OpusHead', 'latin1'), caps: ['client-has-opus'] },
+        { magic: Buffer.from('\x7fFLAC', 'latin1'), caps: ['client-has-flac'] }
+    ];
+
+    // Returns the caps needed for an Ogg stream, or null if the codec is unknown.
+    static oggCodecCaps(data) {
+        if (!Buffer.isBuffer(data) || data.length < 36) return null;
+        if (data.toString('latin1', 0, 4) !== 'OggS') return null;
+        // First page: 27-byte header + segment table, then the BOS packet
+        const start = 27 + data[26];
+        const head = data.subarray(start, start + 16);
+        for (const entry of WTVAudioProxy.OGG_CODEC_CAPS) {
+            if (head.subarray(0, entry.magic.length).equals(entry.magic)) return entry.caps;
+        }
+        return null;
+    }
+
+    clientSupportsNatively(normalizedType, capabilities, data = null) {
         if (!capabilities || typeof capabilities.get !== 'function') return false;
-        const caps = WTVAudioProxy.NATIVE_CAPS[normalizedType];
+        let caps = WTVAudioProxy.NATIVE_CAPS[normalizedType];
         if (!caps) return false;
-        // Ogg may hold Vorbis or Opus, so require every possible codec to be supported
+        if (normalizedType === 'audio/ogg') {
+            // Check the codec actually in the stream; if it can't be
+            // identified, require every Ogg codec we know of.
+            const oggCaps = WTVAudioProxy.oggCodecCaps(data);
+            if (oggCaps) caps = oggCaps;
+        }
         return caps.every((c) => capabilities.get(c) === true);
     }
 
-    shouldProxy(contentType, capabilities = null) {
+    shouldProxy(contentType, capabilities = null, data = null) {
         if (!this.isEnabled()) return false;
         const normalized = this.normalizeContentType(contentType);
         if (!normalized || !this.config.types.includes(normalized)) return false;
-        return !this.clientSupportsNatively(normalized, capabilities);
+        return !this.clientSupportsNatively(normalized, capabilities, data);
     }
 
     async inspectDuration(sourceData) {
@@ -156,7 +181,7 @@ class WTVAudioProxy {
     }
 
     async transformIfNeeded(headers, data, capabilities = null) {
-        if (!headers || !this.shouldProxy(headers['Content-type'], capabilities)) {
+        if (!headers || !this.shouldProxy(headers['Content-type'], capabilities, data)) {
             return { headers, data };
         }
 

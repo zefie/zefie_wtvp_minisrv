@@ -1533,7 +1533,7 @@ async function sendToClient(socket, headers_obj, data = null, throttle = 0) {
     if (isWebTVClient && wtvAudioProxy && wtvAudioProxy.isEnabled()) {
         const contype_key = wtvshared.getCaseInsensitiveKey('content-type', headers_obj);
         const clientCaps = (socket.ssid && ssid_sessions[socket.ssid]) ? ssid_sessions[socket.ssid].capabilities : null;
-        if (contype_key && wtvAudioProxy.shouldProxy(headers_obj[contype_key], clientCaps)) {
+        if (contype_key && wtvAudioProxy.shouldProxy(headers_obj[contype_key], clientCaps, data)) {
             try {
                 const transformResult = await wtvAudioProxy.transformIfNeeded(headers_obj, data, clientCaps);
                 headers_obj = transformResult.headers;
