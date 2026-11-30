@@ -2035,6 +2035,7 @@ async function processRequest(socket, data_hex, skipSecure = false, encryptedReq
                     socket_sessions[socket.id].wtvsec.DecodeTicket(headers["wtv-ticket"]);
                     socket_sessions[socket.id].wtvsec.ticket_b64 = headers["wtv-ticket"];
                     socket_sessions[socket.id].wtvsec.SecureOn();
+                    armSecureHeaderTimeout(socket);
                 }
                 if (socket_sessions[socket.id].secure !== true) {
                     // first time so reroll sessions
@@ -2067,8 +2068,12 @@ async function processRequest(socket, data_hex, skipSecure = false, encryptedReq
                         } else {
                             secure_headers = await processRequest(socket, socket_sessions[socket.id].secure_buffer, true, true);
                         }
-                        if (!secure_headers) return;
+                        if (!secure_headers) {
+                            armSecureHeaderTimeout(socket);
+                            return;
+                        }
 
+                        clearSecureHeaderTimeout(socket);
                         delete socket_sessions[socket.id].secure_buffer;
                         if (minisrv_config.config.debug_flags.debug) console.debug(" # Encrypted Request (SECURE ON)", "on", socket.id);
                         if (!secure_headers.request) {
@@ -2084,6 +2089,7 @@ async function processRequest(socket, data_hex, skipSecure = false, encryptedReq
                         });
                     } else {
                         socket_sessions[socket.id].headers = headers;
+                        armSecureHeaderTimeout(socket);
                         return;
                     }
                 }
@@ -2311,7 +2317,34 @@ async function processRequest(socket, data_hex, skipSecure = false, encryptedReq
     }
 }
 
+/**
+ * Starts (if not already running) a timer that drops the connection if a complete
+ * encrypted request is not received in time. Guards against RC4 desync stalls,
+ * where the decrypted stream is garbage and headers never complete.
+ */
+function armSecureHeaderTimeout(socket) {
+    const sess = socket_sessions[socket.id];
+    if (!sess || sess.secure_header_timer) return;
+    const timeout = (minisrv_config.config.secure_header_timeout || 20) * 1000;
+    sess.secure_header_timer = setTimeout(function () {
+        if (!socket_sessions[socket.id]) return;
+        delete socket_sessions[socket.id].secure_header_timer;
+        console.warn(` # Timed out waiting for encrypted request on socket ${socket.id} after ${timeout / 1000}s (possible RC4 desync), dropping connection`);
+        cleanupSocket(socket);
+        socket.destroy();
+    }, timeout);
+}
+
+function clearSecureHeaderTimeout(socket) {
+    const sess = socket_sessions[socket.id];
+    if (sess && sess.secure_header_timer) {
+        clearTimeout(sess.secure_header_timer);
+        delete sess.secure_header_timer;
+    }
+}
+
 async function cleanupSocket(socket) {
+    clearSecureHeaderTimeout(socket);
     try {
         if (socket_sessions[socket.id]) {
             if (!minisrv_config.config.debug_flags.quiet) console.debug(' * Cleaning up disconnected socket', socket.id, `(${socket_sessions[socket.id].socket_total_read || 0} bytes read, ${socket_sessions[socket.id].socket_total_written || 0} bytes written) (${socket.remoteAddress})`);

@@ -44,6 +44,7 @@
     "verbosity": 2, // 0 thru 4, lowest is quietest, higher is more verbose. Best set to 4 if something is going wrong.
     "socket_timeout": 86400, // How long after we last gotten a request from a client before we clean up its data. The client can always restore it with the ticket.
     "post_data_socket_timeout": 30, // How long until we give up waiting for data from the client in a POST transfer. Too little and POSTs will fail when dialup retrains. Too much and the server may stall waiting.
+    "secure_header_timeout": 20, // How long to wait for a complete encrypted (SECURE ON) request before dropping the connection. Guards against RC4 desync stalls; the client will retry.
     "error_log_file": "errors.log", // Where to write errors to disk
     "catchall_file_name": "catchall.js", // default catchall filename
     "hide_minisrv_version": true, // hide or show the minisrv version (eg like Apache version, can be hidden to hide known exploits for older version)
