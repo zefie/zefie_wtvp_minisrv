@@ -1763,6 +1763,9 @@ async function sendToClient(socket, headers_obj, data = null, throttle = 0) {
 
 async function sendToSocket(socket, data, throttle = 0) {
     const chunk_size = 16384;
+    // we're responding, so the request was understood; no longer waiting on encrypted headers
+    clearSecureHeaderTimeout(socket);
+    if (socket_sessions[socket.id]) socket_sessions[socket.id].sending = true;
     if (!throttle || throttle <= 0) {
         let can_write = true;
         let close_socket = false;
@@ -1791,6 +1794,7 @@ async function sendToSocket(socket, data, throttle = 0) {
             }
         }
         if (socket.bytesWritten === expected_data_out || close_socket) {
+            delete socket_sessions[socket.id].sending;
             socket_sessions[socket.id].socket_total_written = socket.bytesWritten;
             if (socket_sessions[socket.id].expecting_post_data) delete socket_sessions[socket.id].expecting_post_data;
             if (socket_sessions[socket.id].header_buffer) delete socket_sessions[socket.id].header_buffer;
@@ -1825,6 +1829,8 @@ async function sendToSocket(socket, data, throttle = 0) {
         }
     }
 
+    if (!socket_sessions[socket.id]) return;
+    delete socket_sessions[socket.id].sending;
     socket_sessions[socket.id].socket_total_written = socket.bytesWritten;
     if (socket_sessions[socket.id].expecting_post_data) delete socket_sessions[socket.id].expecting_post_data;
     if (socket_sessions[socket.id].header_buffer) delete socket_sessions[socket.id].header_buffer;
@@ -2326,13 +2332,25 @@ function armSecureHeaderTimeout(socket) {
     const sess = socket_sessions[socket.id];
     if (!sess || sess.secure_header_timer) return;
     const timeout = (minisrv_config.config.secure_header_timeout || 20) * 1000;
-    sess.secure_header_timer = setTimeout(function () {
-        if (!socket_sessions[socket.id]) return;
-        delete socket_sessions[socket.id].secure_header_timer;
-        console.warn(` # Timed out waiting for encrypted request on socket ${socket.id} after ${timeout / 1000}s (possible RC4 desync), dropping connection`);
+    // only fire after a full period of no socket activity, so slow-but-progressing
+    // transfers (e.g. client still receiving a large response over dialup) are left alone
+    const snapshot = () => `${socket.bytesRead}:${socket.bytesWritten}`;
+    let last = snapshot();
+    const check = function () {
+        const s = socket_sessions[socket.id];
+        if (!s) return;
+        const now = snapshot();
+        if (now !== last || s.sending || socket.writableLength > 0) {
+            last = now;
+            s.secure_header_timer = setTimeout(check, timeout);
+            return;
+        }
+        delete s.secure_header_timer;
+        console.warn(` # No activity for ${timeout / 1000}s while waiting for encrypted request on socket ${socket.id} (possible RC4 desync), dropping connection`);
         cleanupSocket(socket);
         socket.destroy();
-    }, timeout);
+    };
+    sess.secure_header_timer = setTimeout(check, timeout);
 }
 
 function clearSecureHeaderTimeout(socket) {
