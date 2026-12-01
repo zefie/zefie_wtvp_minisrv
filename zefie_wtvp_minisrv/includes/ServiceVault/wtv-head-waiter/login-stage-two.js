@@ -104,11 +104,15 @@ wtv-expire-all: client:closeallpanels
 			headers += "wtv-service: reset\n";
 			headers += wtvshared.getServiceString('all', { "exceptions": ["wtv-register"], "session_data": session_data });
 			if (offline_user_list) headers += "wtv-offline-user-list: " + offline_user_list + "\n";
+			let messenger_server = (minisrv_config.services.msnserver || {}).advertise_host;
+			if (messenger_server === "service_ip") messenger_server = minisrv_config.config.service_ip;
+			if (!messenger_server) messenger_enabled = 0;
 			headers += `wtv-messenger-authorized: ${messenger_authorized}
 wtv-messenger-enable: ${messenger_enabled}
 wtv-messagewatch-checktimeoffset: off
-wtv-messenger-server: YOUR_PUBLIC_IP_OR_HOSTNAME
-wtv-user-name: ${session_data.getSessionData("messenger_email")}
+`;
+			if (messenger_server) headers += `wtv-messenger-server: ${messenger_server}\n`;
+			headers += `wtv-user-name: ${session_data.getSessionData("messenger_email")}
 wtv-messenger-login-url: wtv-passport:/messengerlogin
 `;
 		} else {

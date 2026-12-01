@@ -30,7 +30,7 @@
 //       "handler_extra_vars": ["ssid_sessions"],
 //       "port": 1863,
 //       "switchboard_port": 1864,
-//       "advertise_host": "192.168.1.3",
+//       "advertise_host": "192.168.1.3", // or "service_ip" to use config.service_ip
 //       "debug": true
 //     }
 //   }
@@ -64,7 +64,9 @@ class WTVMessenger {
         this.sb_port = this.service_config.switchboard_port || 1864;
         this.bind_host = this.service_config.bind_host || '0.0.0.0';
         // Host told to the box for switchboard connections (must be reachable by the box)
+        // "service_ip" is a special value meaning minisrv_config.config.service_ip
         this.advertise_host = this.service_config.advertise_host || this.service_config.host || '127.0.0.1';
+        if (this.advertise_host === 'service_ip') this.advertise_host = (minisrv_config.config || {}).service_ip || '127.0.0.1';
 
         // Live state
         this.online = new Map();       // email -> { socket, status, displayName }
