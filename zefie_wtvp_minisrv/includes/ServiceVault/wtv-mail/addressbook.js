@@ -797,8 +797,13 @@ Location: wtv-mail:/addressbook`;
 			break;
 
 		default:
-			headers = `302 Moved temporarily
+			// Don't clobber the camefrom=messenger page rendered above
+			// with a redirect (the box then lands on the plain mail
+			// address book in a Messenger context and errors out).
+			if (camefrom !== "messenger") {
+				headers = `302 Moved temporarily
 Location: wtv-mail:/addressbook`;
+			}
 			break;
 	}
 }
