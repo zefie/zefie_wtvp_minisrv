@@ -1,5 +1,12 @@
 const minisrv_service_file = true;
 
+// The Messenger address is locked to the user's minisrv e-mail address:
+// subscriber_username + chosen domain form (full domain_name or short
+// service_name), pre-selected to match the stored Messenger domain.
+const sub_username = session_data.getSessionData("subscriber_username") || "";
+const stored_domain = (session_data.getSessionData("messenger_domain") || "").toLowerCase();
+const domain_is_service = (stored_domain === minisrv_config.config.service_name.toLowerCase());
+
 headers = `200 OK
 Connection: Keep-Alive
 Content-Type: text/html`
@@ -60,6 +67,8 @@ Messenger account
 <tr>
 <td absheight=195 valign=top>
 Type your Messenger account details here.
+<p>Your Messenger address is the
+same as your WebTV e-mail address.
 <p>The settings will take effect
 the next time you connect to WebTV.
 </table>
@@ -68,20 +77,16 @@ the next time you connect to WebTV.
 <table cellspacing=0 cellpadding=0>
 <tr>
 <td align=left>
-User Name<form action=validate-messenger-account>
-<INPUT noSubmit name="email" id="email" Value="${session_data.getSessionData("messenger_email") || ""}"
-bgcolor=#444444 text=#ffdd33 cursor=#cc9933
-TYPE="input" ASCIIONLY
-SIZE="16"
-MAXLENGTH="16"></FONT>
+Your Messenger address<form action=validate-messenger-account>
 <p>
-<input type="hidden" autosubmit="onLeave">
-<select name="domain">
-<option value="escargot.chat">@escargot.chat
-</option><option value="escargot.live">@escargot.live
+${sub_username}<select name="domain">
+<option value="${minisrv_config.config.domain_name}"${domain_is_service ? "" : " selected"}>@${minisrv_config.config.domain_name}
+</option><option value="${minisrv_config.config.service_name}"${domain_is_service ? " selected" : ""}>@${minisrv_config.config.service_name}
 </option></select>
 <p>
-Password
+<input type="hidden" autosubmit="onLeave">
+<p>
+Password (at least 8 characters)
 <INPUT noSubmit name="password" id="password" Value=""
 bgcolor=#444444 text=#ffdd33 cursor=#cc9933
 TYPE="password" ASCIIONLY

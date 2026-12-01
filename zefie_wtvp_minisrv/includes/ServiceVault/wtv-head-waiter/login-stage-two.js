@@ -107,7 +107,7 @@ wtv-expire-all: client:closeallpanels
 			headers += `wtv-messenger-authorized: ${messenger_authorized}
 wtv-messenger-enable: ${messenger_enabled}
 wtv-messagewatch-checktimeoffset: off
-wtv-messenger-server: msnmsgr.escargot.chat
+wtv-messenger-server: YOUR_PUBLIC_IP_OR_HOSTNAME
 wtv-user-name: ${session_data.getSessionData("messenger_email")}
 wtv-messenger-login-url: wtv-passport:/messengerlogin
 `;

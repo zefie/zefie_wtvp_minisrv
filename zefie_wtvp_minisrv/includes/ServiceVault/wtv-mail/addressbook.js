@@ -700,9 +700,9 @@ ${(!newaddress) ? `<input type=hidden name="id" value="${request_headers.query.i
 		case "add":
 			let nameExists = false;
 			let addrExists = false;
-			// dumbass protection for making addresses look proper in the list
-			let address = request_headers.query.address.split("@")[0];
-			address += `@${minisrv_config.config.domain_name}`;
+			// keep a typed domain as-is; only append our domain if none was typed
+			let address = (request_headers.query.address || "").trim();
+			if (!address.includes("@")) address += `@${minisrv_config.config.domain_name}`;
 			// sanity checks to make sure the user doesn't have duplicate names/addresses
 			address_book.forEach(user => {
 				if (user.name.includes(request_headers.query.nickname)) {
@@ -743,9 +743,9 @@ Location: wtv-mail:/addressbook`;
 			if (!nickname) {
 				nickname = address_book[request_headers.query.id].nickname
 			}
-			// dumbass protection for making addresses look proper in the list
-			address = address.split("@")[0];
-			address += `@${minisrv_config.config.domain_name}`;
+			// keep a typed domain as-is; only append our domain if none was typed
+			address = (address || "").trim();
+			if (!address.includes("@")) address += `@${minisrv_config.config.domain_name}`;
 			nameExists = false;
 			addrExists = false;
 			if (address_book.length > 1) {

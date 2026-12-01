@@ -426,17 +426,24 @@ class WTVMail {
         if (!to_addr) return "Your message could not be sent.<p>You must specify an addressee in the <blackface>To:</blackface> area.";
 
 
-        if (to_addr.indexOf('@') === -1) to_addr += "@"+this.minisrv_config.config.service_name;
+        if (to_addr.indexOf('@') === -1) to_addr += "@"+this.minisrv_config.config.domain_name;
         const username = to_addr.split("@")[0];
-        const dest_minisrv = to_addr.split("@")[1] || this.minisrv_config.config.service_name;
+        const dest_minisrv = to_addr.split("@")[1] || this.minisrv_config.config.domain_name;
+
+        // Pages display addresses as username@domain_name, so accept both
+        // the configured domain_name and service_name as local.
+        const local_domains = [
+            this.minisrv_config.config.service_name.toLowerCase(),
+            this.minisrv_config.config.domain_name.toLowerCase()
+        ];
 
         // local only for now
-        if (dest_minisrv.toLowerCase() !== this.minisrv_config.config.service_name.toLowerCase()) {
+        if (!local_domains.includes(dest_minisrv.toLowerCase())) {
             return "The m-mail address <strong>" + to_addr + "</strong> is not supported by this MiniSrv.";
         }
 
         // find user if local
-        if (dest_minisrv.toLowerCase() === this.minisrv_config.config.service_name.toLowerCase()) {
+        if (local_domains.includes(dest_minisrv.toLowerCase())) {
             const dest_user_mailstore = this.getUserMailstore(username);
             // user does not exist
             if (!dest_user_mailstore) return "The user <strong>" + username + "</strong> does not exist on MiniSrv <strong>" + dest_minisrv + "</strong>";

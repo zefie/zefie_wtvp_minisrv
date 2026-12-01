@@ -14,8 +14,23 @@ const ok = '1';
 
 if (request_headers.query.address) {
     const address_split = request_headers.query.address.split("@");
-    const domain = address_split[1];
-    if (domain !== "escargot.chat" && domain !== "escargot.live") data = fail
+    const domain = (address_split[1] || "").toLowerCase();
+    // Accept this server's own domains (from config), matching the
+    // addresses the mail/Messenger pages display and accept, plus the
+    // Escargot domains for servers still using Escargot for Messenger,
+    // plus any federated peer Messenger domains (msnserver peers config)
+    // so cross-server buddy addresses verify too.
+    const local_domains = [
+        minisrv_config.config.domain_name.toLowerCase(),
+        minisrv_config.config.service_name.toLowerCase(),
+        "escargot.chat",
+        "escargot.live"
+    ];
+    const msn_peers = (minisrv_config.services.msnserver || {}).peers || [];
+    for (const peer of msn_peers) {
+        for (const d of (peer.domains || [])) local_domains.push(String(d).toLowerCase());
+    }
+    if (!local_domains.includes(domain)) data = fail
     else data = ok;
 } else {
     data = fail;

@@ -81,7 +81,7 @@ if (session_data.getSessionData("messenger_enabled") === 1) {
 <tr>
 <td align=left>
 <a href="messenger-enable">Turn messenger `;
-if (!session_data.getSessionData("messenger_enabled") === 1) {
+if (session_data.getSessionData("messenger_enabled") !== 1) {
 	data += "on"
 } else {
 	data += "off"
