@@ -221,8 +221,13 @@ class WTVTellyScriptTokenizer {
     }
 
     // Tokenize a constant delimited by single quotes.
+    // Like the client scanner: value = (value << 8) | char for up to 4 chars,
+    // then stored as hex nibbles (nibble | 0x30), so '\0' is an empty constant
+    // and '8' is 0x38. Pushing the raw char as a "digit" made '\0' emit a stray
+    // NUL (old interpreters, e.g. LC2 minibrowser: "missing )") and every other
+    // char literal decode wrong ('8' -> 8, '$' / 'A' / ',' -> 0).
     tokenizeConstant() {
-        const constantDigits = [];
+        let value = 0;
         // Read characters until we hit the closing constant delimiter.
         while (this.index <= this.endIndex) {
             let ch = this.getNextCharacter();
@@ -230,8 +235,12 @@ class WTVTellyScriptTokenizer {
             if (ch === "\\") {
                 ch = this.consumeEscapeSequence();
             }
-            // In the original code the character code is adjusted.
-            constantDigits.push(ch.charCodeAt(0) - 0x30);
+            value = ((value << 8) | (ch.charCodeAt(0) & 0xFF)) >>> 0;
+        }
+        const constantDigits = [];
+        const hexString = value.toString(16);
+        for (let i = 0; i < hexString.length; i++) {
+            constantDigits.push(parseInt(hexString[i], 16));
         }
         this.tokenizeConstantNumber(constantDigits);
     }

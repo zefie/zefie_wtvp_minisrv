@@ -224,6 +224,11 @@ class WTVSec {
             { mode: CryptoJS.mode.ECB, padding: CryptoJS.pad.NoPadding }
         );
 
+        // PrepareTicket writes challenge_signed_key ahead of challenge_raw, so the
+        // two must always come from the same challenge. Without this, a ticket
+        // decoded by DecodeTicket and then re-prepared (setTicketData) was prefixed
+        // with whatever key IssueChallenge used, and the next DecodeTicket failed.
+        this.challenge_signed_key = key;
         this.challenge_raw = challenge_raw;
         this.challenge_key = this.current_shared_key;
 
