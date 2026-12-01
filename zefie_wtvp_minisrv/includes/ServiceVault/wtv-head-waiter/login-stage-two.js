@@ -104,8 +104,8 @@ wtv-expire-all: client:closeallpanels
 			headers += "wtv-service: reset\n";
 			headers += wtvshared.getServiceString('all', { "exceptions": ["wtv-register"], "session_data": session_data });
 			if (offline_user_list) headers += "wtv-offline-user-list: " + offline_user_list + "\n";
-			let messenger_server = (minisrv_config.services.msnserver || {}).advertise_host;
-			if (messenger_server === "service_ip") messenger_server = minisrv_config.config.service_ip;
+			const messenger_server_obj = wtvshared.getUserMessengerServer(session_data);
+			const messenger_server = (messenger_server_obj && (messenger_server_obj.id !== 'builtin' || messenger_server_obj.available)) ? messenger_server_obj.host : null;
 			if (!messenger_server) messenger_enabled = 0;
 			headers += `wtv-messenger-authorized: ${messenger_authorized}
 wtv-messenger-enable: ${messenger_enabled}

@@ -1372,6 +1372,116 @@ class WTVShared {
     }
 
     /**
+     * Describe the built-in Messenger server (WTVMessenger / "msnserver" service).
+     * @returns {object} { id: 'builtin', name, host, domains, available }
+     */
+    getBuiltinMessengerServer() {
+        const cfg = this.minisrv_config.config || {};
+        const svc = this.minisrv_config.services.msnserver || {};
+        let host = svc.advertise_host || null;
+        if (host === 'service_ip') host = cfg.service_ip || null;
+        const domains = [cfg.domain_name, cfg.service_name].filter(Boolean).map((d) => d.toLowerCase());
+        return {
+            id: 'builtin',
+            name: cfg.service_name || 'minisrv',
+            host: host,
+            domains: domains,
+            available: (this.isConfiguredService('msnserver') && !!host)
+        };
+    }
+
+    /**
+     * List the third-party Messenger servers users may choose from (config.messenger_third_party_servers).
+     * @returns {Array<object>} [{ id, name, host, domains, passport_rdr_url }]
+     */
+    getThirdPartyMessengerServers() {
+        const list = (this.minisrv_config.config || {}).messenger_third_party_servers;
+        if (!Array.isArray(list)) return [];
+        return list.filter((s) => s && s.id && s.host && s.id !== 'builtin').map((s) => ({
+            id: String(s.id),
+            name: s.name || s.id,
+            host: s.host,
+            domains: (Array.isArray(s.domains) ? s.domains : []).map((d) => String(d).toLowerCase()),
+            passport_rdr_url: s.passport_rdr_url || null
+        }));
+    }
+
+    /**
+     * Whether users may enter their own (unlisted) third-party Messenger server.
+     * @returns {boolean}
+     */
+    isCustomMessengerServerAllowed() {
+        return (this.minisrv_config.config || {}).messenger_allow_custom_server !== false;
+    }
+
+    /**
+     * Check that a string is a usable Messenger server hostname or IP.
+     * @param {string} host
+     * @returns {boolean}
+     */
+    isValidMessengerHost(host) {
+        if (!host || typeof host !== 'string' || host.length > 253) return false;
+        return /^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)*$/.test(host);
+    }
+
+    /**
+     * Describe a user-entered (unlisted) third-party Messenger server.
+     * @param {string|null} host Server hostname, or null if not yet set
+     * @returns {object} { id: 'custom', name, host, domains, passport_rdr_url }
+     */
+    getCustomMessengerServer(host = null) {
+        return {
+            id: 'custom',
+            name: 'Other server',
+            host: host || null,
+            domains: [],
+            passport_rdr_url: host ? `https://${host}/rdr/pprdr.asp` : null
+        };
+    }
+
+    /**
+     * Find a Messenger server by id ('builtin', 'custom', or a listed third-party id).
+     * @param {string} id
+     * @param {object} session_data WTVClientSessionData, used to look up a custom server's host
+     * @returns {object|null}
+     */
+    getMessengerServerById(id, session_data = null) {
+        if (!id) return null;
+        if (id === 'builtin') return this.getBuiltinMessengerServer();
+        if (id === 'custom') {
+            if (!this.isCustomMessengerServerAllowed()) return null;
+            return this.getCustomMessengerServer(session_data ? session_data.getSessionData("messenger_custom_host") : null);
+        }
+        return this.getThirdPartyMessengerServers().find((s) => s.id === id) || null;
+    }
+
+    /**
+     * Resolve which Messenger server a user is set to use.
+     * An explicit "messenger_server" choice wins. Otherwise, a user with an existing
+     * Messenger config pointing at a non-local domain keeps that third-party server;
+     * everyone else defaults to the built-in server (or the first third-party server
+     * if the built-in one is not configured).
+     * @param {object} session_data WTVClientSessionData
+     * @returns {object|null} server object (see getBuiltinMessengerServer / getThirdPartyMessengerServers)
+     */
+    getUserMessengerServer(session_data) {
+        const builtin = this.getBuiltinMessengerServer();
+        const third_party = this.getThirdPartyMessengerServers();
+        const stored = session_data ? session_data.getSessionData("messenger_server") : null;
+        const chosen = this.getMessengerServerById(stored, session_data);
+        if (chosen) return chosen;
+
+        const domain = (session_data ? (session_data.getSessionData("messenger_domain") || "") : "").toLowerCase();
+        if (domain && !builtin.domains.includes(domain)) {
+            const match = third_party.find((s) => s.domains.includes(domain));
+            if (match) return match;
+            if (third_party.length > 0) return third_party[0];
+        }
+        if (builtin.available || third_party.length === 0) return builtin;
+        return third_party[0];
+    }
+
+    /**
      * Check a service's "requires_caps" list against a client session.
      * Services without requires_caps are available to everyone.
      * @param {string} service Service name

@@ -55,6 +55,16 @@
     "unauthorized_url": "wtv-1800:/unauthorized?", // Where to send unauthorized users
     "enable_port_isolation": true, // Only respond to services on their correct ports
     "domain_name": "minisrv.local", // For personalizing mail and MSNTV2
+    "messenger_third_party_servers": [ // Third-party MSN Messenger servers users can choose instead of the built-in "msnserver"
+      {
+        "id": "escargot",
+        "name": "Escargot",
+        "host": "msnmsgr.escargot.chat",
+        "domains": [ "escargot.chat", "escargot.live" ],
+        "passport_rdr_url": "https://msnmsgr.escargot.chat/rdr/pprdr.asp" // used for MSNP8 Passport logins
+      }
+    ],
+    "messenger_allow_custom_server": true, // Let users enter their own (unlisted) third-party Messenger server
     "require_valid_ssid": false, // require a valid SSID (with valid CRC)
     "user_accounts": { // user account settings
       "max_users_per_account": 6, // Max total users (including primary) per account

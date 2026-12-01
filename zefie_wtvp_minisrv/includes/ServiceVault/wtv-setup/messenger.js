@@ -73,7 +73,15 @@ if (session_data.getSessionData("messenger_enabled") === 1) {
 	data += "on"
 } else {
 	data += "off"
-} data += `</b>.
+} data += `</b>.`;
+{
+	const msgr_server = wtvshared.getUserMessengerServer(session_data);
+	if (msgr_server) {
+		data += `<p>Server: <b>${wtvshared.htmlEntitize((msgr_server.id === 'custom') ? (msgr_server.host || "not set") : msgr_server.name)}${(msgr_server.id === 'builtin') ? " (built-in)" : ""}</b>`;
+		if (msgr_server.id === 'builtin' && !msgr_server.available) data += `<p>The built-in Messenger server is not available.`;
+	}
+}
+data += `
 </table>
 <TD WIDTH=20>
 <TD WIDTH=198 VALIGN=top ALIGN=left>

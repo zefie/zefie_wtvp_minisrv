@@ -19,8 +19,10 @@ if (messenger_email && messenger_password) {
 		data = crypto.createHash('md5').update(request_headers.request.split('?')[1] + password).digest("hex");
 	} else {
 		console.log(" *** Logging into Messenger via MSNP8")
+		const messenger_server = wtvshared.getUserMessengerServer(session_data);
+		const passport_rdr_url = (messenger_server && messenger_server.passport_rdr_url) || 'https://msnmsgr.escargot.chat/rdr/pprdr.asp';
 		request_is_async = true; // Make us async
-		const request = https.get('https://msnmsgr.escargot.chat/rdr/pprdr.asp', (response) => {
+		const request = https.get(passport_rdr_url, (response) => {
 			let req_data = '';
 			response.on('data', (chunk) => {
 				req_data += chunk.toString();
