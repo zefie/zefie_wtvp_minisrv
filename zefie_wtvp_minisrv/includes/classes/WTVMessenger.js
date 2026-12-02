@@ -1,4 +1,4 @@
-// WTVMessenger.js — MSNP3 Messenger server for minisrv (v0.2.0, with federation)
+// WTVMessenger.js — MSNP3 Messenger server for minisrv (v0.3.0, with federation)
 // Serves the Messenger client built into the WebTV app ROM (Blim),
 // so minisrv can run its own Messenger service instead of relying on Escargot.
 //
@@ -63,6 +63,17 @@
 // exact match exists. The saved identity stays canonical for presence
 // and lists; only login resolution is aliased, and only between the two
 // local domains (never peer or foreign domains).
+//
+// Federated login (optional, off by default): with
+// "allow_federated_login": true on BOTH peered servers, a user whose
+// address belongs to a peer can sign in at this server. This server
+// sends the peer a one-time challenge over the authenticated peer link
+// (AUTHREQ); the peer (home server) hashes it with the stored password
+// locally and returns only the hash (AUTHACK) plus the user's lists.
+// The password never crosses between servers. The home server stays
+// the owner of the lists: the host holds a session copy in memory and
+// forwards every add/remove/rename back home to persist. A newer
+// sign-in anywhere kicks the older session (KICK over the peer link).
 
 const net = require('net');
 const fs = require('fs');
@@ -78,13 +89,17 @@ class WTVMessenger {
         this.service_config = minisrv_config.services[service_name] || {};
         this.wtvshared = wtvshared;
         this.ssid_sessions = ssid_sessions || [];
-        this.version = '0.2.0';
+        this.version = '0.3.0';
         this.debug = this.service_config.debug || false;
 
         this.port = this.service_config.port || 1863;
         this.sb_port = this.service_config.switchboard_port || 1864;
         // PC login: allow stored-account auth when no live box session exists
         this.allow_pc_login = this.service_config.allow_pc_login === true;
+        // Federated login: allow peer-domain users to sign in here (and
+        // answer AUTHREQ for our own users signing in at a peer). Both
+        // sides must enable it; default off = v0.2.0 behavior.
+        this.allow_federated_login = this.service_config.allow_federated_login === true;
         this.bind_host = this.service_config.bind_host || '0.0.0.0';
         // Host told to the box for switchboard connections (must be reachable by the box)
         // "service_ip" is a special value meaning minisrv_config.config.service_ip
@@ -119,6 +134,11 @@ class WTVMessenger {
         this.peer_conns = new Map();      // peer object -> { socket, authed }
         this.remote_presence = new Map(); // email -> { status, displayName, peer }
         this.s2s_sessions = new Map();    // s2s sessionId -> local SB session
+
+        // Federated login state
+        this.fed_users = new Map();       // email -> session copy of a peer user's lists (+ home peer); never persisted locally
+        this.pending_fed_auth = new Map();// reqId -> { socket, trid, email, challenge, peer, timer }
+        this.hosted_elsewhere = new Map();// local email -> peer currently hosting that user's session
 
         // Persistent store: { users: { email: { serial, displayName, FL:{}, AL:{}, BL:{}, RL:{} } } }
         this.store = { users: {} };
@@ -197,10 +217,44 @@ class WTVMessenger {
 
     getUser(email) {
         email = (email || '').toLowerCase();
+        // Federated users signed in here keep a session copy of their
+        // lists (owned by their home server); never write them to our store.
+        const fed = this.fed_users.get(email);
+        if (fed) return fed;
         if (!this.store.users[email]) {
             this.store.users[email] = { serial: 1, displayName: email, FL: {}, AL: {}, BL: {}, RL: {} };
         }
         return this.store.users[email];
+    }
+
+    // Non-creating user lookup (federated session copy first, then store).
+    lookupUser(email) {
+        email = (email || '').toLowerCase();
+        return this.fed_users.get(email) || this.store.users[email] || null;
+    }
+
+    // After a list/display-name mutation: persist locally for our own
+    // users, or forward the change to the home server for federated
+    // users signed in here (home persists and replies LISTACK).
+    forwardListAdd(email, list, target, name) {
+        email = (email || '').toLowerCase();
+        const fed = this.fed_users.get(email);
+        if (fed && fed.home) this.peerSend(fed.home, `LISTADD ${email} ${list} ${target} ${this.b64e(name || target)}`);
+        else this.saveStore();
+    }
+
+    forwardListRem(email, list, target) {
+        email = (email || '').toLowerCase();
+        const fed = this.fed_users.get(email);
+        if (fed && fed.home) this.peerSend(fed.home, `LISTREM ${email} ${list} ${target}`);
+        else this.saveStore();
+    }
+
+    forwardSetName(email, name) {
+        email = (email || '').toLowerCase();
+        const fed = this.fed_users.get(email);
+        if (fed && fed.home) this.peerSend(fed.home, `SETNAME ${email} ${this.b64e(name)}`);
+        else this.saveStore();
     }
 
     // Find a live minisrv session whose Messenger identity matches this email.
@@ -290,7 +344,10 @@ class WTVMessenger {
     // identity — PC clients reject dotless addresses (user@HackTV), so
     // their users type the domain_name form. Returns
     // { email: canonicalEmail, session: liveSession|null, plainPw } or null.
-    findAccountForLogin(email) {
+    // allowStored gates the stored-account fallback (PC login); the
+    // federated-login AUTHREQ handler passes true when federated login
+    // is enabled so home accounts resolve the same way.
+    findAccountForLogin(email, allowStored = this.allow_pc_login) {
         const target = (email || '').toLowerCase();
         const at = target.lastIndexOf('@');
         if (at < 1) return null;
@@ -315,7 +372,7 @@ class WTVMessenger {
         // 1) exact identity: live session, then stored account (PC login)
         let session = this.findSessionByEmail(target);
         if (session) return fromSession(session, target);
-        if (this.allow_pc_login) {
+        if (allowStored) {
             const acct = fromStored(target);
             if (acct) return acct;
         }
@@ -327,7 +384,7 @@ class WTVMessenger {
                 const altEmail = `${userPart}@${alt}`;
                 session = this.findSessionByEmail(altEmail);
                 if (session) return fromSession(session, altEmail);
-                if (this.allow_pc_login) {
+                if (allowStored) {
                     const acct = fromStored(altEmail);
                     if (acct) return acct;
                 }
@@ -424,6 +481,8 @@ class WTVMessenger {
         if (st && st.email && this.online.get(st.email) && this.online.get(st.email).socket === socket) {
             this.online.delete(st.email);
             this.broadcastPresence(st.email, 'FLN');
+            // Federated user: discard the session copy of their lists
+            this.fed_users.delete(st.email);
             this.log('NS DISCONNECT (was online):', st.email);
         } else {
             this.log('NS DISCONNECT');
@@ -467,6 +526,30 @@ class WTVMessenger {
                     const email = (parts[4] || '').toLowerCase();
                     const acct = this.findAccountForLogin(email);
                     if (!acct || !acct.plainPw) {
+                        // Federated login: the address belongs to a peer.
+                        // Ask the home server to verify (challenge-response
+                        // over the peer link; password never crosses).
+                        const peer = this.allow_federated_login ? this.peerForEmail(email) : null;
+                        if (peer) {
+                            const reqId = crypto.randomBytes(8).toString('hex');
+                            const challenge = String(Math.floor(100000000 + Math.random() * 900000000));
+                            const timer = setTimeout(() => {
+                                if (this.pending_fed_auth.delete(reqId)) {
+                                    this.log('USR: federated auth timeout for', email);
+                                    this.send(socket, `911 ${trid}`);
+                                    socket.end();
+                                }
+                            }, 10000);
+                            this.pending_fed_auth.set(reqId, { socket, trid, email, challenge, peer, timer });
+                            if (!this.peerSend(peer, `AUTHREQ ${reqId} ${email} ${challenge}`)) {
+                                clearTimeout(timer);
+                                this.pending_fed_auth.delete(reqId);
+                                this.log('USR: peer link down, federated login unavailable for', email);
+                                this.send(socket, `911 ${trid}`);
+                                socket.end();
+                            }
+                            return;
+                        }
                         this.log('USR: no live minisrv session for', email);
                         this.send(socket, `911 ${trid}`);
                         socket.end();
@@ -482,11 +565,15 @@ class WTVMessenger {
                 } else if (parts[3] === 'S') {
                     let expected = null;
                     try {
-                        if (st.expectedPw) expected = this.md5(st.challenge + st.expectedPw);
+                        // Federated login: home server already computed
+                        // md5(challenge + password); compare hashes directly.
+                        if (st.expectedHash) expected = st.expectedHash;
+                        else if (st.expectedPw) expected = this.md5(st.challenge + st.expectedPw);
                     } catch (e) {
                         console.error(' * MSN: password check error:', e.message);
                     }
                     st.expectedPw = null;
+                    st.expectedHash = null;
                     if (!expected || (parts[4] || '').toLowerCase() !== expected) {
                         this.log('USR: MD5 mismatch for', st.email);
                         this.send(socket, `911 ${trid}`);
@@ -494,12 +581,25 @@ class WTVMessenger {
                         return;
                     }
                     st.authed = true;
+                    // Federated login: install the session copy of the
+                    // user's lists (owned by their home server).
+                    if (st.fedHome && st.pendingFedUser) {
+                        this.fed_users.set(st.email, st.pendingFedUser);
+                        st.pendingFedUser = null;
+                        this.log('USR: federated login ok for', st.email, '(home:', st.fedHome.host + ')');
+                    }
                     const user = this.getUser(st.email);
                     // If this account is already online elsewhere, kick the old connection
                     const existing = this.online.get(st.email);
                     if (existing && existing.socket !== socket) {
                         this.send(existing.socket, 'OUT');
                         existing.socket.end();
+                    }
+                    // If one of our users was hosted on a peer, kick that session
+                    const hostedAt = this.hosted_elsewhere.get(st.email);
+                    if (hostedAt) {
+                        this.peerSend(hostedAt, `KICK ${st.email}`);
+                        this.hosted_elsewhere.delete(st.email);
                     }
                     this.online.set(st.email, { socket, status: 'HDN', displayName: user.displayName });
                     this.send(socket, `USR ${trid} OK ${st.email} ${user.displayName} 1 0`);
@@ -542,7 +642,9 @@ class WTVMessenger {
                     user.FL[target] = newName;
                 }
                 user.serial++;
-                this.saveStore();
+                if (target === st.email) this.forwardSetName(st.email, newName);
+                else if (user.FL[target] !== undefined) this.forwardListAdd(st.email, 'FL', target, newName);
+                else if (!this.fed_users.has(st.email)) this.saveStore();
                 this.send(socket, `REA ${trid} ${user.serial} ${target} ${newName}`);
                 // Federation: push the new display name to peers
                 if (target === st.email && this.peers.length > 0 && this.online.has(st.email)) {
@@ -590,7 +692,7 @@ class WTVMessenger {
                 const user = this.getUser(st.email);
                 user[listName][target] = name;
                 user.serial++;
-                this.saveStore();
+                this.forwardListAdd(st.email, listName, target, name);
                 this.send(socket, `ADD ${trid} ${listName} ${user.serial} ${target} ${name}`);
                 if (listName === 'FL') {
                     // Remote (federated) target: ask the peer to record the
@@ -598,8 +700,10 @@ class WTVMessenger {
                     const peer = this.peerForEmail(target);
                     if (peer) {
                         this.peerSend(peer, `ADDREQ ${st.email} ${target} ${this.b64e(user.displayName)}`);
+                        const tOnl2 = this.online.get(target);
                         const r = this.remote_presence.get(target);
-                        if (r) this.send(socket, `ILN ${trid} NLN ${target} ${r.displayName}`);
+                        if (tOnl2 && tOnl2.status && tOnl2.status !== 'HDN') this.send(socket, `ILN ${trid} ${tOnl2.status} ${target} ${tOnl2.displayName}`);
+                        else if (r) this.send(socket, `ILN ${trid} NLN ${target} ${r.displayName}`);
                         break;
                     }
                     // Reverse list: target sees us in their RL
@@ -607,7 +711,7 @@ class WTVMessenger {
                     if (tUser.RL[st.email] === undefined) {
                         tUser.RL[st.email] = user.displayName;
                         tUser.serial++;
-                        this.saveStore();
+                        this.forwardListAdd(target, 'RL', st.email, user.displayName);
                         const tOnl = this.online.get(target);
                         if (tOnl) this.send(tOnl.socket, `ADD 0 RL ${tUser.serial} ${st.email} ${user.displayName}`);
                     }
@@ -628,7 +732,7 @@ class WTVMessenger {
                 const user = this.getUser(st.email);
                 delete user[listName][target];
                 user.serial++;
-                this.saveStore();
+                this.forwardListRem(st.email, listName, target);
                 this.send(socket, `REM ${trid} ${listName} ${user.serial} ${target}`);
                 if (listName === 'FL') {
                     // Remote (federated) target: tell the peer to drop the
@@ -636,14 +740,14 @@ class WTVMessenger {
                     const peer = this.peerForEmail(target);
                     if (peer) {
                         this.peerSend(peer, `REMREQ ${st.email} ${target}`);
-                        if (this.remote_presence.has(target)) this.send(socket, `FLN ${target}`);
+                        if (this.remote_presence.has(target) || this.online.has(target)) this.send(socket, `FLN ${target}`);
                         break;
                     }
                     const tUser = this.getUser(target);
                     if (tUser.RL[st.email] !== undefined) {
                         delete tUser.RL[st.email];
                         tUser.serial++;
-                        this.saveStore();
+                        this.forwardListRem(target, 'RL', st.email);
                         const tOnl = this.online.get(target);
                         if (tOnl) this.send(tOnl.socket, `REM 0 RL ${tUser.serial} ${st.email}`);
                     }
@@ -686,7 +790,7 @@ class WTVMessenger {
     }
 
     isBlockedBy(ownerEmail, otherEmail) {
-        const owner = this.store.users[(ownerEmail || '').toLowerCase()];
+        const owner = this.lookupUser(ownerEmail);
         return !!(owner && owner.BL[(otherEmail || '').toLowerCase()] !== undefined);
     }
 
@@ -721,7 +825,7 @@ class WTVMessenger {
         const onl = this.online.get(email);
         for (const [otherEmail, other] of this.online.entries()) {
             if (otherEmail === email) continue;
-            const otherUser = this.store.users[otherEmail];
+            const otherUser = this.lookupUser(otherEmail);
             if (!otherUser || otherUser.FL[email] === undefined) continue;
             if (this.isBlockedBy(email, otherEmail)) continue;
             if (kind === 'FLN') {
@@ -732,7 +836,7 @@ class WTVMessenger {
         }
         // Federation: tell peers (they filter by their users' FL lists)
         if (this.peers.length > 0) {
-            const name = onl ? onl.displayName : (this.store.users[email] || {}).displayName || email;
+            const name = onl ? onl.displayName : (this.lookupUser(email) || {}).displayName || email;
             for (const peer of this.peers) {
                 this.peerSend(peer, `PRESENCE ${email} ${kind === 'FLN' ? 'FLN' : 'NLN'} ${this.b64e(name)}`);
             }
@@ -748,13 +852,28 @@ class WTVMessenger {
         } else {
             this.remote_presence.set(email, { status: 'NLN', displayName: displayName || email, peer });
         }
+        // One of OUR users signed in at a peer (federated login): track
+        // where they're hosted and kick any local session (newest wins).
+        if (this.local_domains.includes(this.emailDomain(email))) {
+            if (kind === 'FLN') {
+                if (this.hosted_elsewhere.get(email) === peer) this.hosted_elsewhere.delete(email);
+            } else {
+                this.hosted_elsewhere.set(email, peer);
+                const local = this.online.get(email);
+                if (local) {
+                    this.send(local.socket, 'OUT');
+                    local.socket.end();
+                }
+            }
+        }
         let storeChanged = false;
         for (const [otherEmail, other] of this.online.entries()) {
-            const otherUser = this.store.users[otherEmail];
+            const otherUser = this.lookupUser(otherEmail);
             if (!otherUser || otherUser.FL[email] === undefined) continue;
             if (displayName && otherUser.FL[email] !== displayName) {
                 otherUser.FL[email] = displayName;
-                storeChanged = true;
+                if (this.fed_users.has(otherEmail)) this.forwardListAdd(otherEmail, 'FL', email, displayName);
+                else storeChanged = true;
             }
             if (kind === 'FLN') {
                 this.send(other.socket, `FLN ${email}`);
@@ -882,9 +1001,16 @@ class WTVMessenger {
                 if (!st.session || !st.email) return;
                 const target = (parts[2] || '').toLowerCase();
                 const sb = st.session;
-                // Remote (federated) target: open a cross-server session.
-                const peer = this.peerForEmail(target);
-                if (peer) {
+                const tOnl = this.online.get(target);
+                // Remote target: a peer-domain user, or one of our users
+                // currently hosted on a peer (federated login). A target
+                // online HERE (incl. hosted federated users) stays local.
+                let peer = this.peerForEmail(target);
+                if (!peer && !tOnl) {
+                    const r = this.remote_presence.get(target);
+                    if (r) peer = r.peer;
+                }
+                if (peer && !tOnl) {
                     if (sb.remote) {
                         this.send(socket, `217 ${trid}`); // one remote link per session
                         return;
@@ -909,7 +1035,6 @@ class WTVMessenger {
                     }, 15000);
                     return;
                 }
-                const tOnl = this.online.get(target);
                 if (!tOnl) {
                     this.send(socket, `217 ${trid}`); // contact not online
                     return;
@@ -969,6 +1094,10 @@ class WTVMessenger {
     //   CHATOPEN <sessId> <from> <to> <b64fromName>   CHATACK <sessId> <OK|OFFLINE>
     //   CHATJOIN <sessId> <email> <b64name>
     //   CHATMSG <sessId> <from> <b64payload>   CHATCLOSE <sessId> <from>
+    //   AUTHREQ <reqId> <email> <challenge>   AUTHACK <reqId> <hash|DENY> [<canonicalEmail> <serial> <b64name> <b64listsJson>]
+    //   LISTADD <email> <list> <target> <b64name>   LISTREM <email> <list> <target>
+    //   SETNAME <email> <b64name>   LISTACK <email> <serial>
+    //   KICK <email>
     //   PING / PONG
 
     peerHmac(secret, nonce) {
@@ -1069,6 +1198,14 @@ class WTVMessenger {
                 }
             }
         }
+        // Fail federated logins waiting on this peer
+        for (const [reqId, pend] of [...this.pending_fed_auth.entries()]) {
+            if (pend.peer !== peer) continue;
+            this.pending_fed_auth.delete(reqId);
+            clearTimeout(pend.timer);
+            this.send(pend.socket, `911 ${pend.trid}`);
+            pend.socket.end();
+        }
     }
 
     handlePeerLine(socket, line) {
@@ -1137,7 +1274,7 @@ class WTVMessenger {
                 if (tUser.RL[from] === undefined) {
                     tUser.RL[from] = fromName;
                     tUser.serial++;
-                    this.saveStore();
+                    this.forwardListAdd(to, 'RL', from, fromName);
                     const tOnl = this.online.get(to);
                     if (tOnl) this.send(tOnl.socket, `ADD 0 RL ${tUser.serial} ${from} ${fromName}`);
                 }
@@ -1157,8 +1294,14 @@ class WTVMessenger {
                 } else if (ok && to && toName) {
                     // Offline but known: keep the FL display name current
                     let changed = false;
-                    for (const u of Object.values(this.store.users)) {
+                    for (const [uEmail, u] of Object.entries(this.store.users)) {
                         if (u.FL[to] !== undefined && u.FL[to] !== toName) { u.FL[to] = toName; changed = true; }
+                    }
+                    for (const [uEmail, u] of this.fed_users.entries()) {
+                        if (u.FL[to] !== undefined && u.FL[to] !== toName) {
+                            u.FL[to] = toName;
+                            this.forwardListAdd(uEmail, 'FL', to, toName);
+                        }
                     }
                     if (changed) this.saveStore();
                 }
@@ -1173,7 +1316,7 @@ class WTVMessenger {
                 if (tUser.RL[from] !== undefined) {
                     delete tUser.RL[from];
                     tUser.serial++;
-                    this.saveStore();
+                    this.forwardListRem(to, 'RL', from);
                     const tOnl = this.online.get(to);
                     if (tOnl) this.send(tOnl.socket, `REM 0 RL ${tUser.serial} ${from}`);
                 }
@@ -1255,6 +1398,125 @@ class WTVMessenger {
                 this.s2s_sessions.delete(sessId);
                 for (const pSocket of sb.participants.values()) {
                     this.send(pSocket, `BYE ${from}`);
+                }
+                break;
+            }
+
+            case 'AUTHREQ': {
+                // Federated login: a peer asks us to verify one of OUR
+                // users signing in over there. We hash the challenge with
+                // the stored password locally and return only the hash,
+                // plus the user's lists for the host's session copy.
+                const reqId = parts[1] || '';
+                const email = (parts[2] || '').toLowerCase();
+                const challenge = parts[3] || '';
+                if (!reqId) break;
+                if (!this.allow_federated_login || !email || !challenge) {
+                    this.peerSend(peer, `AUTHACK ${reqId} DENY`);
+                    break;
+                }
+                const acct = this.findAccountForLogin(email, true);
+                if (!acct || !acct.plainPw) {
+                    this.peerSend(peer, `AUTHACK ${reqId} DENY`);
+                    break;
+                }
+                const hash = this.md5(challenge + acct.plainPw);
+                const user = this.getUser(acct.email);
+                const lists = { FL: user.FL, AL: user.AL, BL: user.BL, RL: user.RL };
+                this.peerSend(peer, `AUTHACK ${reqId} ${hash} ${acct.email} ${user.serial} ${this.b64e(user.displayName)} ${this.b64e(JSON.stringify(lists))}`);
+                break;
+            }
+
+            case 'AUTHACK': {
+                const reqId = parts[1] || '';
+                const pend = this.pending_fed_auth.get(reqId);
+                if (!pend) break;
+                this.pending_fed_auth.delete(reqId);
+                clearTimeout(pend.timer);
+                if (!parts[2] || parts[2] === 'DENY') {
+                    this.log('USR: federated auth denied for', pend.email);
+                    this.send(pend.socket, `911 ${pend.trid}`);
+                    pend.socket.end();
+                    break;
+                }
+                const st = pend.socket._msn;
+                if (!st) break;
+                st.email = (parts[3] || pend.email).toLowerCase();
+                st.session = null;
+                st.fedHome = pend.peer;
+                st.expectedHash = parts[2].toLowerCase();
+                st.challenge = pend.challenge;
+                let lists = { FL: {}, AL: {}, BL: {}, RL: {} };
+                try { lists = JSON.parse(this.b64d(parts[6] || '')); } catch (e) { /* keep empty lists */ }
+                st.pendingFedUser = {
+                    serial: parseInt(parts[4], 10) || 1,
+                    displayName: this.b64d(parts[5] || '') || st.email,
+                    FL: lists.FL || {}, AL: lists.AL || {}, BL: lists.BL || {}, RL: lists.RL || {},
+                    home: pend.peer
+                };
+                this.send(pend.socket, `USR ${pend.trid} MD5 S ${pend.challenge}`);
+                break;
+            }
+
+            case 'LISTADD': {
+                // A peer hosting one of our users forwards a list change.
+                const email = (parts[1] || '').toLowerCase();
+                const list = parts[2] || '';
+                const target = (parts[3] || '').toLowerCase();
+                const name = this.b64d(parts[4] || '') || target;
+                if (!email || !target || !['FL', 'AL', 'BL', 'RL'].includes(list)) break;
+                const u = this.getUser(email);
+                u[list][target] = name;
+                u.serial++;
+                this.saveStore();
+                this.peerSend(peer, `LISTACK ${email} ${u.serial}`);
+                break;
+            }
+
+            case 'LISTREM': {
+                const email = (parts[1] || '').toLowerCase();
+                const list = parts[2] || '';
+                const target = (parts[3] || '').toLowerCase();
+                if (!email || !target || !['FL', 'AL', 'BL', 'RL'].includes(list)) break;
+                const u = this.getUser(email);
+                delete u[list][target];
+                u.serial++;
+                this.saveStore();
+                this.peerSend(peer, `LISTACK ${email} ${u.serial}`);
+                break;
+            }
+
+            case 'SETNAME': {
+                const email = (parts[1] || '').toLowerCase();
+                const name = this.b64d(parts[2] || '');
+                if (!email || !name) break;
+                const u = this.getUser(email);
+                u.displayName = name;
+                u.serial++;
+                this.saveStore();
+                const onl = this.online.get(email);
+                if (onl) onl.displayName = name;
+                this.peerSend(peer, `LISTACK ${email} ${u.serial}`);
+                break;
+            }
+
+            case 'LISTACK': {
+                // Home persisted a forwarded change; sync the serial.
+                const email = (parts[1] || '').toLowerCase();
+                const fed = this.fed_users.get(email);
+                if (fed) fed.serial = parseInt(parts[2], 10) || fed.serial;
+                break;
+            }
+
+            case 'KICK': {
+                // The user's home server says a newer sign-in happened
+                // there; drop our hosted session for them.
+                const email = (parts[1] || '').toLowerCase();
+                const onl = this.online.get(email);
+                if (onl && this.fed_users.has(email)) {
+                    this.log('KICK: dropping hosted session for', email);
+                    this.send(onl.socket, 'OUT');
+                    onl.socket.end();
                 }
                 break;
             }
