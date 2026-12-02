@@ -6,7 +6,8 @@ wtv-encrypted: true
 Expires: Wed, 09 Oct 1991 22:00:00 GMT
 Content-Type: text/plain`
 
-const messenger_email = session_data.getSessionData("messenger_email");;
+wtvshared.ensureMessengerDefaults(session_data);
+const messenger_email = session_data.getSessionData("messenger_email");
 const messenger_password = session_data.getSessionData("messenger_password");
 
 if (messenger_email && messenger_password) {

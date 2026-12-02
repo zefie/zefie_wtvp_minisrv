@@ -41,6 +41,8 @@ else {
 		human_name = session_data.getSessionData("subscriber_name") || nickname;
 		messenger_enabled = session_data.getSessionData("messenger_enabled") || 0;
 		messenger_authorized = session_data.getSessionData("messenger_authorized") || 0;
+		// No Messenger account yet: default to <user>@<service name> on the built-in server
+		wtvshared.ensureMessengerDefaults(session_data);
 		messenger_email = session_data.getSessionData("messenger_email");
 		timezone = session_data.getSessionData("timezone") || "-0000";
 		gourl = "wtv-home:/splash?";

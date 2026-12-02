@@ -1456,6 +1456,52 @@ class WTVShared {
     }
 
     /**
+     * Give a user who has no Messenger account the built-in one, so turning
+     * Messenger on is enough: <subscriber username>@<service name> (the
+     * built-in server's second domain form; the domain name when there is no
+     * service name). The password is a server-side secret: the box never sees
+     * it, since wtv-passport:/messengerlogin hashes the MSNP challenge here.
+     * Does nothing when the user already has an account or the built-in server
+     * is not available.
+     * @param {object} session_data WTVClientSessionData
+     * @returns {boolean} true if defaults were stored
+     */
+    ensureMessengerDefaults(session_data) {
+        if (!session_data || session_data.getSessionData("messenger_email")) return false;
+        const builtin = this.getBuiltinMessengerServer();
+        if (!builtin.available || builtin.domains.length === 0) return false;
+        const user = session_data.getSessionData("subscriber_username");
+        if (!user) return false;
+        const cfg = this.minisrv_config.config || {};
+        const domain = (cfg.service_name || cfg.domain_name || builtin.domains[0]).toLowerCase();
+        session_data.setSessionData("messenger_server", "builtin");
+        session_data.setSessionData("messenger_email", user);
+        session_data.setSessionData("messenger_domain", domain);
+        if (!session_data.getSessionData("messenger_password"))
+            session_data.setSessionData("messenger_password", session_data.encryptPassword(this.generateString(16)));
+        session_data.saveSessionData();
+        return true;
+    }
+
+    /**
+     * Headers that tell the box which Messenger account and server to use
+     * (the same ones login-stage-two sends). A box takes them at any time, so
+     * pages that change the account or turn Messenger on send them too.
+     * @param {object} session_data WTVClientSessionData
+     * @returns {string} header lines, each ending in a newline ("" when there is no server)
+     */
+    getMessengerAccountHeaders(session_data) {
+        const server_obj = this.getUserMessengerServer(session_data);
+        const server = (server_obj && (server_obj.id !== 'builtin' || server_obj.available)) ? server_obj.host : null;
+        if (!server) return "";
+        return `wtv-messenger-server: ${server}
+wtv-user-name: ${session_data.getSessionData("messenger_email") || ""}
+wtv-domain: ${session_data.getSessionData("messenger_domain") || ""}
+wtv-messenger-login-url: wtv-passport:/messengerlogin
+`;
+    }
+
+    /**
      * Resolve which Messenger server a user is set to use.
      * An explicit "messenger_server" choice wins. Otherwise, a user with an existing
      * Messenger config pointing at a non-local domain keeps that third-party server;

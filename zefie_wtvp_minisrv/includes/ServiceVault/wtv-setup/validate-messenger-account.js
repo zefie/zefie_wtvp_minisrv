@@ -63,8 +63,10 @@ Location: wtv-setup:/messenger`;
     session_data.setSessionData("messenger_domain", email_domain);
     session_data.saveSessionData();
 
+    // Send the new account now so the box reconnects with it (no relogin)
     headers = `300 OK
 wtv-expire-all: wtv-setup:/messenger-account
 wtv-expire-all: wtv-setup:/validate-messenger-account
-Location: wtv-setup:/messenger`
+wtv-expire: wtv-setup:/messenger
+${wtvshared.getMessengerAccountHeaders(session_data)}Location: wtv-setup:/messenger`
 }
