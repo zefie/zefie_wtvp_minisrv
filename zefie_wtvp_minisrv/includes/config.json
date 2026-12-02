@@ -553,6 +553,30 @@
         "crypto"
       ]
     },
+   "msnserver": {
+       "allow_federated_login": false,
+       "protocol": "MSNP",
+       "handler_module": "WTVMessenger",
+       "handler_handles_port": true,
+       "handler_extra_vars": ["ssid_sessions"],
+       "nobind": true,
+       "port": 1863,
+       "switchboard_port": 1864,
+       "advertise_host": "service_ip",
+       "debug": false,
+       "peer_port": 1865,
+       "peers": [
+          /*
+          {
+                other minisrvs in the messenger federation, the secrets much match and they must point to your service_name and domain_name under `domains`
+                "domains": [],
+                "host": "remote.minisrv",
+                "port": 1865,
+                "secret": "seqret1"
+          }
+          */
+        ]
+    },    
     "msntv2": {
       "port": 1694,
       "disabled": true,
