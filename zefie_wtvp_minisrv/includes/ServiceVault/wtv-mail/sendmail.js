@@ -116,6 +116,14 @@ Location: ${gourl}`;
         }
     }
 
+    // The POST parser turns duplicate fields into arrays (and non-UTF8
+    // bodies into Buffers), so message_body is not always a string.
+    // Normalize it before anything calls string methods on it.
+    if (Array.isArray(msg_body))
+        msg_body = msg_body.filter(v => v).pop() || "";
+    else if (msg_body && typeof msg_body !== 'string')
+        msg_body = msg_body.toString();
+
     if (request_headers.query.togglesign === "true") no_signature = false;
     if (request_headers.query.togglesign === "false") no_signature = true;
 
