@@ -1200,6 +1200,10 @@ class WTVShared {
             });
         }
         delete newobj.raw_headers;
+        // never log credentials (PC admin basic auth, admin API keys)
+        for (const k of ['authorization', 'Authorization', 'x-api-key', 'proxy-authorization']) {
+            if (newobj[k]) newobj[k] = String(newobj[k]).split(' ')[0] + ' ********';
+        }
         return newobj;
     }
 

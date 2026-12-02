@@ -37,6 +37,10 @@ let wtvnewsserver = null;
 const protocolServers = [];
 
 const minisrv_config = wtvshared.getMiniSrvConfig(); // snatches minisrv_config
+// PC admin realtime API: keep recent console output in memory so it can be streamed (pc_services /admin/api)
+if (minisrv_config.config.pc_admin && minisrv_config.config.pc_admin.enabled && minisrv_config.config.pc_admin.api && minisrv_config.config.pc_admin.api.enabled) {
+    require(classPath + "/WTVAdminAPI.js").install(minisrv_config.config.pc_admin.api.log_buffer_lines);
+}
 const wtvmime = new WTVMime(minisrv_config);
 const wtvAudioProxy = new WTVAudioProxy(minisrv_config);
 

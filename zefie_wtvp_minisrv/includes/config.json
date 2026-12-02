@@ -83,7 +83,16 @@
         "192.168.1.0/24",
         "127.0.0.1"
       ],
-      "password": "MySeqRetKey1" // change this in user_config.json
+      "password": "MySeqRetKey1", // change this in user_config.json
+      "api": {
+        // realtime JSON admin API at /admin/api on the pc_services port (live source for tools/log_analyzer.js --live)
+        "enabled": false,
+        "api_key": "", // required, at least 24 characters. Generate one with: openssl rand -base64 32
+        "require_https": true, // refuse plain HTTP unless the client is localhost (enable pc_services use_https)
+        "log_buffer_lines": 20000, // recent console lines kept in memory for streaming
+        "max_failures": 5, // failed API key attempts per IP before lockout
+        "lockout_minutes": 15
+      }
     },
     "keys": {
       "initial_shared_key": "bWluaXNydiE=", // Used for the initial RC4 rolling key. 8 bytes base64 encode. If you intend to link multiple minisrv's together, they must all share the same Initial Shared Key.

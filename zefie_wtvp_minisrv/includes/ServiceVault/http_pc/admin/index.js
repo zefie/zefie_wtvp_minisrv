@@ -7,7 +7,6 @@ if (auth === true) {
     let password = null;
     if (request_headers.authorization) {
         const authheader = request_headers.authorization.split(' ');
-        console.log(request_headers)
 
         if (authheader[0] === "Basic") {
             password = Buffer.from(authheader[1], 'base64').toString();
