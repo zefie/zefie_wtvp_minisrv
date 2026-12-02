@@ -1064,6 +1064,9 @@ function apiGet(opts, query) {
             headers: { Authorization: 'Bearer ' + opts.key, Accept: 'application/json' },
             ca: opts.ca || undefined,
             rejectUnauthorized: !opts.insecure,
+            // fresh connection per poll: Node's default keep-alive agent would pin the first resolved
+            // address forever (the 2s poll never lets it idle out), ignoring later DNS changes
+            agent: false,
             timeout: 15000
         }, (res) => {
             let body = '', size = 0;
