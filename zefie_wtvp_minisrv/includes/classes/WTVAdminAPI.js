@@ -125,7 +125,8 @@ class WTVAdminAPI {
         }
 
         // transport
-        const encrypted = !!(socket && (socket.encrypted || (socket.ssl)));
+        // TLS on this socket, or terminated by a trusted reverse proxy that said so (X-Forwarded-Proto: https)
+        const encrypted = !!(socket && (socket.encrypted || socket.ssl || socket.minisrv_forwarded_https));
         if (api.require_https !== false && !encrypted && !WTVAdminAPI.isLoopback(ip)) {
             return deny(403, 'HTTPS required (pc_admin.api.require_https) for non-localhost clients', true);
         }

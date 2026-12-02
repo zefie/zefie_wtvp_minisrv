@@ -2401,6 +2401,56 @@ async function cleanupSocket(socket) {
     }
 }
 
+function normalizeAddress(ip) {
+    return String(ip || '').trim().replace(/^\[|\]$/g, '').replace(/^::ffff:/i, '');
+}
+
+function isTrustedProxy(ip) {
+    const list = minisrv_config.config.trusted_proxies;
+    if (!ip || !Array.isArray(list) || !list.length) return false;
+    ip = normalizeAddress(ip);
+    return list.some((entry) => {
+        entry = normalizeAddress(entry);
+        if (entry === ip) return true;
+        // CIDR matching (IPv4 only, same as the other whitelists)
+        if (entry.includes('/') && net.isIPv4(ip)) {
+            try { return wtvshared.isInSubnet(ip, entry); } catch (e) { return false; }
+        }
+        return false;
+    });
+}
+
+/**
+ * For PC services behind a reverse proxy: when the connecting peer is a trusted proxy, use the
+ * client address from X-Forwarded-For (right-most untrusted hop) or X-Real-IP as socket.remoteAddress.
+ * Re-evaluated on every request, since a proxy may reuse one upstream connection for many clients.
+ * The real peer stays available as socket.minisrv_peer_address.
+ */
+function applyForwardedClient(socket, headers) {
+    if (socket.minisrv_peer_address === undefined) socket.minisrv_peer_address = normalizeAddress(socket.remoteAddress);
+    const peer = socket.minisrv_peer_address;
+    let client = peer;
+    let forwardedHttps = false;
+    if (isTrustedProxy(peer)) {
+        const chain = String(headers['x-forwarded-for'] || '').split(',').map(normalizeAddress).filter((a) => net.isIP(a));
+        let found = null;
+        for (let i = chain.length - 1; i >= 0; i--) {
+            if (!isTrustedProxy(chain[i])) { found = chain[i]; break; }
+        }
+        if (!found && chain.length) found = chain[0];
+        if (!found) {
+            const realIp = normalizeAddress(headers['x-real-ip']);
+            if (net.isIP(realIp)) found = realIp;
+        }
+        if (found) client = found;
+        forwardedHttps = String(headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase() === 'https';
+    }
+    // shadow the net.Socket getter with the effective client address for everything downstream
+    Object.defineProperty(socket, 'remoteAddress', { value: client, writable: true, configurable: true, enumerable: true });
+    socket.minisrv_forwarded = client !== peer;
+    socket.minisrv_forwarded_https = forwardedHttps;
+}
+
 function getSocketRandomID(socket) {
     //return parseInt(crc16('CCITT-FALSE', Buffer.from(String(req.socket.remoteAddress) + String(req.socket.remotePort), "utf8")).toString(16), 16);
     return parseInt(
@@ -2712,6 +2762,8 @@ if (!minisrv_config.config.bind_ip) minisrv_config.config.bind_ip = "0.0.0.0";
 pc_bind_ports.every(function (v) {
     try {
         const server = express();
+        // resolve the real client address when behind a trusted reverse proxy (config.trusted_proxies)
+        server.use((req, res, next) => { applyForwardedClient(req.socket, req.headers); next(); });
         server.use(express.raw({ type: '*/*' }))
         const service_name = getServiceByPort(v);
         let service_handler = http;

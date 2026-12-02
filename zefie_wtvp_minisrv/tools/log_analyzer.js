@@ -1332,7 +1332,46 @@ async function main() {
         process.stdout.write(JSON.stringify(rep, null, 2) + '\n');
         process.exit(0);
     }
-    await startServer(an, opts, live, exclusive, getParsing);
+    const server = await startServer(an, opts, live, exclusive, getParsing);
+    installShutdown(server);
+}
+
+/**
+ * Make Ctrl+C reliable on Windows: handle the console signals explicitly and, when attached to an
+ * interactive console, also watch for the raw Ctrl+C byte (some Windows terminals deliver it as input
+ * instead of a signal). Open browser keep-alive connections never hold the process open.
+ */
+function installShutdown(server) {
+    let stopping = false;
+    const shutdown = (why) => {
+        if (stopping) process.exit(130); // second Ctrl+C: don't wait for anything
+        stopping = true;
+        console.log(`\n * ${why}, shutting down...`);
+        if (process.stdin.isTTY && process.stdin.setRawMode) {
+            try { process.stdin.setRawMode(false); } catch (e) { /* ignore */ }
+        }
+        const force = setTimeout(() => process.exit(0), 1000);
+        force.unref();
+        try { if (server.closeAllConnections) server.closeAllConnections(); } catch (e) { /* ignore */ }
+        server.close(() => process.exit(0));
+    };
+    for (const sig of ['SIGINT', 'SIGTERM', 'SIGBREAK', 'SIGHUP']) {
+        try { process.on(sig, () => shutdown(sig)); } catch (e) { /* signal not supported on this platform */ }
+    }
+    if (process.stdin.isTTY && process.stdin.setRawMode) {
+        try {
+            process.stdin.setRawMode(true);
+            process.stdin.resume();
+            process.stdin.on('data', (buf) => {
+                for (const b of buf) {
+                    if (b === 0x03) return shutdown('Ctrl+C'); // ETX
+                    if (b === 0x71 || b === 0x51) return shutdown('q pressed'); // q / Q
+                }
+            });
+            process.on('exit', () => { try { process.stdin.setRawMode(false); } catch (e) { /* ignore */ } });
+            console.log(' * Press Ctrl+C or q to quit.');
+        } catch (e) { /* not a real console */ }
+    }
 }
 
 function fmtCount(n) { return Number(n).toLocaleString(); }
@@ -1341,4 +1380,4 @@ if (require.main === module) {
     main().catch((e) => { console.error(e); process.exit(1); });
 }
 
-module.exports = { Analyzer, splitPrefix, checkUrl, signature };
+module.exports = { Analyzer, splitPrefix, checkUrl, signature, main };
