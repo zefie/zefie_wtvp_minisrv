@@ -31,6 +31,8 @@
 //       "port": 1863,
 //       "switchboard_port": 1864,
 //       "advertise_host": "192.168.1.3", // or "service_ip" to use config.service_ip
+//       "blocked_ips": ["203.0.113.9"],
+//       "blocked_ip_prefixes": ["203.0.113."],
 //       "debug": true
 //     }
 //   }
@@ -44,11 +46,30 @@
 // computation wtv-passport/messengerlogin.js performs for the box.
 // Contact lists and display names persist in
 // SessionStore/minisrv_internal_msn/messenger.json.
+//
+// PC login (optional, off by default): with "allow_pc_login": true in the
+// msnserver config, a login with no live session falls back to the stored
+// account files (SessionStore/accounts/*/*/user*.json): the account whose
+// messenger_email@messenger_domain matches has its messenger_password
+// decrypted with the server user_data_key and checked the same way. This
+// lets a pre-Passport PC client (MSN Messenger 2.0-4.6, MSNP3 + MD5) sign
+// in with a WebTV user's Messenger credentials. NOTE: with this on, anyone
+// who can reach port 1863 can attempt password guesses against known
+// addresses — the live-session requirement no longer gates login.
+//
+// Login alias: PC clients reject dotless addresses (user@HackTV), so a
+// login typed with one local domain (domain_name) resolves to the same
+// account saved under the other local domain (service_name) when no
+// exact match exists. The saved identity stays canonical for presence
+// and lists; only login resolution is aliased, and only between the two
+// local domains (never peer or foreign domains).
 
 const net = require('net');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+let CryptoJS = null;
+try { CryptoJS = require('crypto-js'); } catch (e) { /* PC login unavailable without it */ }
 
 class WTVMessenger {
     constructor(minisrv_config, service_name, wtvshared, sendToClient, netArg, ssid_sessions) {
@@ -62,6 +83,8 @@ class WTVMessenger {
 
         this.port = this.service_config.port || 1863;
         this.sb_port = this.service_config.switchboard_port || 1864;
+        // PC login: allow stored-account auth when no live box session exists
+        this.allow_pc_login = this.service_config.allow_pc_login === true;
         this.bind_host = this.service_config.bind_host || '0.0.0.0';
         // Host told to the box for switchboard connections (must be reachable by the box)
         // "service_ip" is a special value meaning minisrv_config.config.service_ip
@@ -72,6 +95,15 @@ class WTVMessenger {
         this.online = new Map();       // email -> { socket, status, displayName }
         this.sb_sessions = new Map();  // sessionId -> { id, cookie, participants: Map(email -> socket), pending: Map(email -> cookie) }
         this.next_sb_id = 1;
+
+        // Permanent scanner IP blocks (optional, config-driven; empty = off).
+        // Mirrors the BLOCKED_IPS / BLOCKED_IP_PREFIXES check app.js applies
+        // in handleSocket() for WTVP ports — handler_handles_port modules run
+        // their own listeners, so they must check for themselves. Config:
+        //   "blocked_ips": ["203.0.113.9"],
+        //   "blocked_ip_prefixes": ["203.0.113."]
+        this.blocked_ips = new Set((this.service_config.blocked_ips || []).map(ip => String(ip)));
+        this.blocked_ip_prefixes = (this.service_config.blocked_ip_prefixes || []).map(p => String(p));
 
         // Federation (server-to-server peering). Empty peers = single-server.
         this.peer_port = this.service_config.peer_port || 1865;
@@ -135,6 +167,25 @@ class WTVMessenger {
         if (this.debug) console.log(' * MSN:', ...args);
     }
 
+    cleanIP(socket) {
+        return String((socket && socket.remoteAddress) || '').replace(/^::ffff:/, '');
+    }
+
+    isBlockedIP(ip) {
+        return this.blocked_ips.has(ip) || this.blocked_ip_prefixes.some(p => ip.startsWith(p));
+    }
+
+    // Returns true (and drops the socket) when the peer is permanently blocked.
+    dropIfBlocked(socket, label) {
+        const ip = this.cleanIP(socket);
+        if (ip && this.isBlockedIP(ip)) {
+            this.log(`${label} BLOCKED IP dropped:`, ip);
+            socket.destroy();
+            return true;
+        }
+        return false;
+    }
+
     saveStore() {
         if (!this.store_path) return;
         try {
@@ -164,6 +215,123 @@ class WTVMessenger {
                 const mDomain = s.getSessionData('messenger_domain');
                 if (mEmail && mDomain && (`${mEmail}@${mDomain}`.toLowerCase() === target)) return s;
             } catch (e) { /* ignore broken session entries */ }
+        }
+        return null;
+    }
+
+    // PC login support: locate the stored account for an email by
+    // scanning SessionStore/accounts/*/*/user*.json — the same files
+    // WTVClientSessionData persists session data to. Returns
+    // { email, password } (password still encrypted), or null. Never throws.
+    findStoredAccountByEmail(email) {
+        const target = (email || '').toLowerCase();
+        try {
+            let accounts_dir = null;
+            try {
+                if (this.wtvshared && typeof this.wtvshared.getAbsolutePath === 'function') {
+                    accounts_dir = this.wtvshared.getAbsolutePath(this.minisrv_config.config.SessionStore + path.sep + 'accounts');
+                }
+            } catch (e) { accounts_dir = null; }
+            if (!accounts_dir || typeof accounts_dir !== 'string') {
+                accounts_dir = path.join(__dirname, '..', '..', 'SessionStore', 'accounts');
+            }
+            if (!fs.existsSync(accounts_dir)) return null;
+            for (const ssid_dir of fs.readdirSync(accounts_dir)) {
+                const ssid_path = path.join(accounts_dir, ssid_dir);
+                let user_dirs;
+                try {
+                    if (!fs.lstatSync(ssid_path).isDirectory()) continue;
+                    user_dirs = fs.readdirSync(ssid_path);
+                } catch (e) { continue; }
+                for (const user_dir of user_dirs) {
+                    const user_path = path.join(ssid_path, user_dir);
+                    let files;
+                    try {
+                        if (!fs.lstatSync(user_path).isDirectory()) continue;
+                        files = fs.readdirSync(user_path);
+                    } catch (e) { continue; }
+                    for (const file of files) {
+                        if (!/^user\d+\.json$/.test(file)) continue;
+                        try {
+                            const user_data = JSON.parse(fs.readFileSync(path.join(user_path, file), 'utf8'));
+                            const mEmail = user_data.messenger_email;
+                            const mDomain = user_data.messenger_domain;
+                            if (mEmail && mDomain && (`${mEmail}@${mDomain}`.toLowerCase() === target)) {
+                                return { email: target, password: user_data.messenger_password || null };
+                            }
+                        } catch (e) { /* skip unreadable/corrupt user files */ }
+                    }
+                }
+            }
+        } catch (e) {
+            console.error(' * MSN: stored account lookup error:', e.message);
+        }
+        return null;
+    }
+
+    // Decrypt a stored messenger_password the same way
+    // WTVClientSessionData.decryptPassword does (AES, server user_data_key).
+    decryptStoredPassword(crypt) {
+        try {
+            if (!CryptoJS || !crypt) return null;
+            const key = this.minisrv_config && this.minisrv_config.config && this.minisrv_config.config.keys && this.minisrv_config.config.keys.user_data_key;
+            if (!key) return null;
+            const pw = CryptoJS.AES.decrypt(crypt, key).toString(CryptoJS.enc.Utf8);
+            return pw || null;
+        } catch (e) {
+            return null;
+        }
+    }
+
+    // Resolve a login email to the account that should authenticate it.
+    // Exact identity first (live session, then stored account for PC
+    // login). If the typed address uses one local domain but the account
+    // was saved under the other local domain, resolve to the saved
+    // identity — PC clients reject dotless addresses (user@HackTV), so
+    // their users type the domain_name form. Returns
+    // { email: canonicalEmail, session: liveSession|null, plainPw } or null.
+    findAccountForLogin(email) {
+        const target = (email || '').toLowerCase();
+        const at = target.lastIndexOf('@');
+        if (at < 1) return null;
+        const userPart = target.slice(0, at);
+        const domainPart = target.slice(at + 1);
+
+        const fromSession = (session, canonical) => {
+            let plainPw = null;
+            try {
+                plainPw = session.decryptPassword(session.getSessionData('messenger_password'));
+            } catch (e) {
+                console.error(' * MSN: password decrypt error:', e.message);
+            }
+            return { email: canonical, session, plainPw };
+        };
+        const fromStored = (canonical) => {
+            const stored = this.findStoredAccountByEmail(canonical);
+            if (!stored) return null;
+            return { email: canonical, session: null, plainPw: this.decryptStoredPassword(stored.password) };
+        };
+
+        // 1) exact identity: live session, then stored account (PC login)
+        let session = this.findSessionByEmail(target);
+        if (session) return fromSession(session, target);
+        if (this.allow_pc_login) {
+            const acct = fromStored(target);
+            if (acct) return acct;
+        }
+
+        // 2) alias: same username under the other local domain
+        if (this.local_domains.includes(domainPart)) {
+            for (const alt of this.local_domains) {
+                if (alt === domainPart) continue;
+                const altEmail = `${userPart}@${alt}`;
+                session = this.findSessionByEmail(altEmail);
+                if (session) return fromSession(session, altEmail);
+                if (this.allow_pc_login) {
+                    const acct = fromStored(altEmail);
+                    if (acct) return acct;
+                }
+            }
         }
         return null;
     }
@@ -241,6 +409,7 @@ class WTVMessenger {
 
     startNotificationServer() {
         this.ns_server = net.createServer((socket) => {
+            if (this.dropIfBlocked(socket, 'NS')) return;
             socket._msn = { email: null, challenge: null, session: null, status: null, authed: false };
             this.log('NS CONNECT from', socket.remoteAddress);
             this.attachLineReader(socket, (line) => this.handleNSLine(socket, line));
@@ -268,40 +437,56 @@ class WTVMessenger {
         const st = socket._msn;
 
         switch (cmd) {
-            case 'VER':
-                this.send(socket, `VER ${trid} MSNP3`);
+            case 'VER': {
+                // Reply with a protocol the client actually offered:
+                // MSNP3 if listed, else MSNP4 (our dialect covers both).
+                const offered = parts.slice(2);
+                const proto = offered.includes('MSNP3') ? 'MSNP3'
+                    : (offered.includes('MSNP4') ? 'MSNP4' : 'MSNP3');
+                this.send(socket, `VER ${trid} ${proto}`);
                 break;
+            }
 
             case 'INF':
                 this.send(socket, `INF ${trid} MD5`);
                 break;
 
             case 'CVR':
-                this.send(socket, `CVR ${trid} 5.0.0544 5.0.0544 1.0.0000 http://messenger.msn.com http://messenger.msn.com`);
+            case 'CVQ': {
+                // Echo the client's own version as "recommended" so old PC
+                // clients (MSN 2.0-4.6) don't read a higher recommended
+                // version as a forced upgrade and disconnect with a
+                // "not compatible" error. Minimum stays 1.0.0000.
+                const clientVer = /^\d+\.\d+\.\d+$/.test(parts[7] || '') ? parts[7] : '1.0.0000';
+                this.send(socket, `${cmd} ${trid} ${clientVer} ${clientVer} 1.0.0000 http://messenger.msn.com http://messenger.msn.com`);
                 break;
+            }
 
             case 'USR': {
                 if (parts[3] === 'I') {
                     const email = (parts[4] || '').toLowerCase();
-                    const session = this.findSessionByEmail(email);
-                    if (!session) {
+                    const acct = this.findAccountForLogin(email);
+                    if (!acct || !acct.plainPw) {
                         this.log('USR: no live minisrv session for', email);
                         this.send(socket, `911 ${trid}`);
                         socket.end();
                         return;
                     }
-                    st.email = email;
-                    st.session = session;
+                    if (acct.email !== email) this.log('USR: login alias', email, '->', acct.email);
+                    if (!acct.session) this.log('USR: PC login (stored account, no live session) for', acct.email);
+                    st.email = acct.email; // canonical saved identity
+                    st.session = acct.session; // null for PC logins
+                    st.expectedPw = acct.plainPw;
                     st.challenge = String(Math.floor(100000000 + Math.random() * 900000000));
                     this.send(socket, `USR ${trid} MD5 S ${st.challenge}`);
                 } else if (parts[3] === 'S') {
                     let expected = null;
                     try {
-                        const pw = st.session.decryptPassword(st.session.getSessionData('messenger_password'));
-                        expected = this.md5(st.challenge + pw);
+                        if (st.expectedPw) expected = this.md5(st.challenge + st.expectedPw);
                     } catch (e) {
                         console.error(' * MSN: password check error:', e.message);
                     }
+                    st.expectedPw = null;
                     if (!expected || (parts[4] || '').toLowerCase() !== expected) {
                         this.log('USR: MD5 mismatch for', st.email);
                         this.send(socket, `911 ${trid}`);
@@ -325,8 +510,12 @@ class WTVMessenger {
             case 'SYN': {
                 if (!st.authed) return;
                 const user = this.getUser(st.email);
-                const flEmails = Object.keys(user.FL);
-                this.send(socket, `SYN ${trid} ${user.serial} ${flEmails.length}`);
+                // MSNP3 sync sequence: SYN, GTC, BLP, then LST for
+                // FL/AL/BL/RL — all sharing the SYN TrID. Real PC clients
+                // wait for the full sequence; the box tolerates less.
+                this.send(socket, `SYN ${trid} ${user.serial}`);
+                this.send(socket, `GTC ${trid} ${user.serial} A`);
+                this.send(socket, `BLP ${trid} ${user.serial} AL`);
                 for (const listName of ['FL', 'AL', 'BL', 'RL']) {
                     const entries = Object.entries(user[listName]);
                     if (entries.length === 0) {
@@ -595,6 +784,7 @@ class WTVMessenger {
 
     startSwitchboardServer() {
         this.sb_server = net.createServer((socket) => {
+            if (this.dropIfBlocked(socket, 'SB')) return;
             socket._sb = { email: null, session: null };
             this.log('SB CONNECT from', socket.remoteAddress);
             this.attachLineReader(socket, (line) => this.handleSBLine(socket, line));
@@ -827,6 +1017,7 @@ class WTVMessenger {
 
     startPeerServer() {
         this.peer_server = net.createServer((socket) => {
+            if (this.dropIfBlocked(socket, 'PEER')) return;
             const nonce = crypto.randomBytes(16).toString('hex');
             socket._peer = { peer: null, authed: false, nonce };
             this.log('PEER CONNECT from', socket.remoteAddress);
