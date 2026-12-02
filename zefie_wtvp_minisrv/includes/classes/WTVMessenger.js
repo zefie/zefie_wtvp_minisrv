@@ -67,10 +67,13 @@
 // Federated login (optional, off by default): with
 // "allow_federated_login": true on BOTH peered servers, a user whose
 // address belongs to a peer can sign in at this server. This server
-// sends the peer a one-time challenge over the authenticated peer link
-// (AUTHREQ); the peer (home server) hashes it with the stored password
-// locally and returns only the hash (AUTHACK) plus the user's lists.
-// The password never crosses between servers. The home server stays
+// asks the user's home server (AUTHREQ) for a one-time challenge
+// (AUTHCHAL), relays it to the client, and passes the client's response
+// back (AUTHVERIFY); the home server checks it against the stored
+// password and, only on success, returns the user's lists (AUTHACK).
+// Neither the password nor a crackable hash of it reaches the host, and
+// repeated failures lock the account out of federated login for 15 min.
+// Only the verified host may change that user's lists afterwards. The home server stays
 // the owner of the lists: the host holds a session copy in memory and
 // forwards every add/remove/rename back home to persist. A newer
 // sign-in anywhere kicks the older session (KICK over the peer link).
@@ -137,8 +140,18 @@ class WTVMessenger {
 
         // Federated login state
         this.fed_users = new Map();       // email -> session copy of a peer user's lists (+ home peer); never persisted locally
-        this.pending_fed_auth = new Map();// reqId -> { socket, trid, email, challenge, peer, timer }
-        this.hosted_elsewhere = new Map();// local email -> peer currently hosting that user's session
+        this.pending_fed_auth = new Map();// reqId -> { socket, trid, email, peer, timer, stage } (host side)
+        this.hosted_elsewhere = new Map();// local email -> peer currently hosting that user's session (set only after WE verified the password)
+        this.home_auth = new Map();       // reqId -> { peer, email, pw, challenge, timer } (home side, awaiting AUTHVERIFY)
+        this.fed_auth_failures = new Map();// local email -> { count, first } (home side brute-force guard)
+        this.fed_auth_max_failures = 5;
+        this.fed_auth_window_ms = 15 * 60 * 1000;
+        this.max_list_entries = 1000;     // per contact list (FL/AL/BL/RL)
+        // Client input limits (untrusted clients must not exhaust memory)
+        this.max_line_length = 4096;      // one protocol command line
+        this.max_msg_length = 8192;       // one MSG payload (MSN's own limit is ~1664)
+        this.sb_idle_ms = 5 * 60 * 1000;  // reap switchboard sessions nobody joined
+        this.valid_statuses = ['NLN', 'BSY', 'IDL', 'BRB', 'AWY', 'PHN', 'LUN', 'HDN'];
 
         // Persistent store: { users: { email: { serial, displayName, FL:{}, AL:{}, BL:{}, RL:{} } } }
         this.store = { users: {} };
@@ -424,7 +437,19 @@ class WTVMessenger {
                         continue;
                     }
                     const idx = socket._msnBuffer.indexOf('\r\n');
-                    if (idx === -1) break;
+                    if (idx === -1) {
+                        // Runaway client: a command line never ends
+                        if (socket._msnBuffer.length > this.max_line_length) {
+                            this.log('BOX line too long, dropping', socket.remoteAddress);
+                            socket.destroy();
+                        }
+                        break;
+                    }
+                    if (idx > this.max_line_length) {
+                        this.log('BOX line too long, dropping', socket.remoteAddress);
+                        socket.destroy();
+                        break;
+                    }
                     const line = socket._msnBuffer.slice(0, idx).toString('latin1');
                     socket._msnBuffer = socket._msnBuffer.slice(idx + 2);
                     if (line.length === 0) continue;
@@ -487,6 +512,51 @@ class WTVMessenger {
         } else {
             this.log('NS DISCONNECT');
         }
+        // Drop a federated login still in progress on this connection
+        // (if the home server is already verifying, keep the entry so its
+        // AUTHACK can release the hosting grant; the timer cleans up)
+        if (st && st.fedReqId) {
+            const pend = this.pending_fed_auth.get(st.fedReqId);
+            if (pend && pend.stage !== 'verify') {
+                clearTimeout(pend.timer);
+                this.pending_fed_auth.delete(st.fedReqId);
+            }
+            st.fedReqId = null;
+        }
+    }
+
+    // Complete a successful login (local, PC or federated).
+    finishLogin(socket, trid) {
+        const st = socket._msn;
+        st.authed = true;
+        st.fedReqId = null;
+        const user = this.getUser(st.email);
+        // If this account is already online elsewhere, kick the old connection
+        const existing = this.online.get(st.email);
+        if (existing && existing.socket !== socket) {
+            this.send(existing.socket, 'OUT');
+            existing.socket.end();
+        }
+        // If one of our users was hosted on a peer, kick that session
+        const hostedAt = this.hosted_elsewhere.get(st.email);
+        if (hostedAt) {
+            this.peerSend(hostedAt, `KICK ${st.email}`);
+            this.hosted_elsewhere.delete(st.email);
+        }
+        this.online.set(st.email, { socket, status: 'HDN', displayName: user.displayName });
+        this.send(socket, `USR ${trid} OK ${st.email} ${user.displayName} 1 0`);
+    }
+
+    // Abort a federated login in progress (host side).
+    failFedAuth(reqId, reason, trid) {
+        const pend = this.pending_fed_auth.get(reqId);
+        if (!pend) return;
+        this.pending_fed_auth.delete(reqId);
+        clearTimeout(pend.timer);
+        this.log('USR: federated login failed for', pend.email, '(' + reason + ')');
+        if (pend.socket._msn) pend.socket._msn.fedReqId = null;
+        this.send(pend.socket, `911 ${trid || pend.trid}`);
+        pend.socket.end();
     }
 
     handleNSLine(socket, line) {
@@ -523,25 +593,22 @@ class WTVMessenger {
 
             case 'USR': {
                 if (parts[3] === 'I') {
+                    if (st.authed || st.fedReqId) return; // one login per connection
                     const email = (parts[4] || '').toLowerCase();
                     const acct = this.findAccountForLogin(email);
                     if (!acct || !acct.plainPw) {
                         // Federated login: the address belongs to a peer.
-                        // Ask the home server to verify (challenge-response
-                        // over the peer link; password never crosses).
-                        const peer = this.allow_federated_login ? this.peerForEmail(email) : null;
+                        // The home server issues the challenge and checks
+                        // the client's response itself; we only relay.
+                        // Neither the password nor a hash we could replay
+                        // or crack ever comes back to us.
+                        const peer = (this.allow_federated_login && this.isValidEmail(email)) ? this.peerForEmail(email) : null;
                         if (peer) {
                             const reqId = crypto.randomBytes(8).toString('hex');
-                            const challenge = String(Math.floor(100000000 + Math.random() * 900000000));
-                            const timer = setTimeout(() => {
-                                if (this.pending_fed_auth.delete(reqId)) {
-                                    this.log('USR: federated auth timeout for', email);
-                                    this.send(socket, `911 ${trid}`);
-                                    socket.end();
-                                }
-                            }, 10000);
-                            this.pending_fed_auth.set(reqId, { socket, trid, email, challenge, peer, timer });
-                            if (!this.peerSend(peer, `AUTHREQ ${reqId} ${email} ${challenge}`)) {
+                            const timer = setTimeout(() => this.failFedAuth(reqId, 'timeout'), 15000);
+                            this.pending_fed_auth.set(reqId, { socket, trid, email, peer, timer, stage: 'chal' });
+                            st.fedReqId = reqId;
+                            if (!this.peerSend(peer, `AUTHREQ ${reqId} ${email}`)) {
                                 clearTimeout(timer);
                                 this.pending_fed_auth.delete(reqId);
                                 this.log('USR: peer link down, federated login unavailable for', email);
@@ -560,49 +627,42 @@ class WTVMessenger {
                     st.email = acct.email; // canonical saved identity
                     st.session = acct.session; // null for PC logins
                     st.expectedPw = acct.plainPw;
-                    st.challenge = String(Math.floor(100000000 + Math.random() * 900000000));
+                    st.challenge = String(crypto.randomInt(100000000, 1000000000));
                     this.send(socket, `USR ${trid} MD5 S ${st.challenge}`);
                 } else if (parts[3] === 'S') {
+                    if (st.authed) return;
+                    // Federated login: hand the client's response to the
+                    // home server, which alone knows the password.
+                    if (st.fedReqId) {
+                        const reqId = st.fedReqId;
+                        const pend = this.pending_fed_auth.get(reqId);
+                        const response = (parts[4] || '').toLowerCase();
+                        if (!pend || pend.stage !== 'chalsent' || !/^[0-9a-f]{32}$/.test(response)) {
+                            this.failFedAuth(reqId, 'bad response', trid);
+                            return;
+                        }
+                        pend.stage = 'verify';
+                        pend.trid = trid;
+                        if (!this.peerSend(pend.peer, `AUTHVERIFY ${reqId} ${response}`)) {
+                            this.failFedAuth(reqId, 'peer link down');
+                        }
+                        return;
+                    }
                     let expected = null;
                     try {
-                        // Federated login: home server already computed
-                        // md5(challenge + password); compare hashes directly.
-                        if (st.expectedHash) expected = st.expectedHash;
-                        else if (st.expectedPw) expected = this.md5(st.challenge + st.expectedPw);
+                        if (st.expectedPw && st.challenge) expected = this.md5(st.challenge + st.expectedPw);
                     } catch (e) {
                         console.error(' * MSN: password check error:', e.message);
                     }
                     st.expectedPw = null;
-                    st.expectedHash = null;
-                    if (!expected || (parts[4] || '').toLowerCase() !== expected) {
+                    st.challenge = null; // one response per challenge
+                    if (!expected || !this.safeEqual((parts[4] || '').toLowerCase(), expected)) {
                         this.log('USR: MD5 mismatch for', st.email);
                         this.send(socket, `911 ${trid}`);
                         socket.end();
                         return;
                     }
-                    st.authed = true;
-                    // Federated login: install the session copy of the
-                    // user's lists (owned by their home server).
-                    if (st.fedHome && st.pendingFedUser) {
-                        this.fed_users.set(st.email, st.pendingFedUser);
-                        st.pendingFedUser = null;
-                        this.log('USR: federated login ok for', st.email, '(home:', st.fedHome.host + ')');
-                    }
-                    const user = this.getUser(st.email);
-                    // If this account is already online elsewhere, kick the old connection
-                    const existing = this.online.get(st.email);
-                    if (existing && existing.socket !== socket) {
-                        this.send(existing.socket, 'OUT');
-                        existing.socket.end();
-                    }
-                    // If one of our users was hosted on a peer, kick that session
-                    const hostedAt = this.hosted_elsewhere.get(st.email);
-                    if (hostedAt) {
-                        this.peerSend(hostedAt, `KICK ${st.email}`);
-                        this.hosted_elsewhere.delete(st.email);
-                    }
-                    this.online.set(st.email, { socket, status: 'HDN', displayName: user.displayName });
-                    this.send(socket, `USR ${trid} OK ${st.email} ${user.displayName} 1 0`);
+                    this.finishLogin(socket, trid);
                 }
                 break;
             }
@@ -632,7 +692,9 @@ class WTVMessenger {
             case 'REA': {
                 if (!st.authed) return;
                 const target = (parts[2] || '').toLowerCase();
-                const newName = parts.slice(3).join(' ');
+                // Names reach other users' connections: one clean token
+                const newName = this.cleanName(parts.slice(3).join(' '), target);
+                if (!this.isValidEmail(target)) { this.send(socket, `201 ${trid}`); return; }
                 const user = this.getUser(st.email);
                 if (target === st.email) {
                     user.displayName = newName;
@@ -658,6 +720,7 @@ class WTVMessenger {
             case 'CHG': {
                 if (!st.authed) return;
                 const status = parts[2] || 'NLN';
+                if (!this.valid_statuses.includes(status)) { this.send(socket, `201 ${trid}`); return; }
                 const firstStatus = !st.status;
                 st.status = status;
                 const onl = this.online.get(st.email);
@@ -687,9 +750,14 @@ class WTVMessenger {
                 if (!st.authed) return;
                 const listName = parts[2];
                 const target = (parts[3] || '').toLowerCase();
-                const name = parts.slice(4).join(' ') || target;
-                if (!['FL', 'AL', 'BL'].includes(listName) || !target) return;
+                const name = this.cleanName(parts.slice(4).join(' '), target);
+                if (!['FL', 'AL', 'BL'].includes(listName)) return;
+                if (!this.isValidEmail(target)) { this.send(socket, `201 ${trid}`); return; }
                 const user = this.getUser(st.email);
+                if (user[listName][target] === undefined && Object.keys(user[listName]).length >= this.max_list_entries) {
+                    this.send(socket, `210 ${trid}`); // list full
+                    return;
+                }
                 user[listName][target] = name;
                 user.serial++;
                 this.forwardListAdd(st.email, listName, target, name);
@@ -706,9 +774,11 @@ class WTVMessenger {
                         else if (r) this.send(socket, `ILN ${trid} NLN ${target} ${r.displayName}`);
                         break;
                     }
-                    // Reverse list: target sees us in their RL
-                    const tUser = this.getUser(target);
-                    if (tUser.RL[st.email] === undefined) {
+                    // Reverse list: target sees us in their RL. Only our
+                    // own users get a stored record (no junk entries for
+                    // arbitrary outside addresses), and RL is capped too.
+                    const tUser = this.isLocalEmail(target) ? this.getUser(target) : this.lookupUser(target);
+                    if (tUser && tUser.RL[st.email] === undefined && Object.keys(tUser.RL).length < this.max_list_entries) {
                         tUser.RL[st.email] = user.displayName;
                         tUser.serial++;
                         this.forwardListAdd(target, 'RL', st.email, user.displayName);
@@ -728,7 +798,8 @@ class WTVMessenger {
                 if (!st.authed) return;
                 const listName = parts[2];
                 const target = (parts[3] || '').toLowerCase();
-                if (!['FL', 'AL', 'BL', 'RL'].includes(listName) || !target) return;
+                if (!['FL', 'AL', 'BL', 'RL'].includes(listName)) return;
+                if (!this.isValidEmail(target)) { this.send(socket, `201 ${trid}`); return; }
                 const user = this.getUser(st.email);
                 delete user[listName][target];
                 user.serial++;
@@ -743,8 +814,8 @@ class WTVMessenger {
                         if (this.remote_presence.has(target) || this.online.has(target)) this.send(socket, `FLN ${target}`);
                         break;
                     }
-                    const tUser = this.getUser(target);
-                    if (tUser.RL[st.email] !== undefined) {
+                    const tUser = this.lookupUser(target);
+                    if (tUser && tUser.RL[st.email] !== undefined) {
                         delete tUser.RL[st.email];
                         tUser.serial++;
                         this.forwardListRem(target, 'RL', st.email);
@@ -820,6 +891,65 @@ class WTVMessenger {
         catch (e) { return ''; }
     }
 
+    // ---------------- Peer input validation ----------------
+
+    isLocalEmail(email) {
+        return this.local_domains.includes(this.emailDomain(email));
+    }
+
+    isValidEmail(email) {
+        return typeof email === 'string' && email.length <= 129 &&
+            /^[^\s@\x00-\x1f]{1,64}@[a-z0-9.-]{1,64}$/i.test(email);
+    }
+
+    // Display names from peers are written straight into client protocol
+    // lines: strip control characters (no CR/LF injection), keep them a
+    // single token (MSNP names are URL-encoded) and cap the length.
+    cleanName(name, fallback) {
+        const s = String(name || '').replace(/[\x00-\x1f\x7f]/g, '').replace(/ /g, '%20').slice(0, 387);
+        return s || fallback;
+    }
+
+
+    safeEqual(a, b) {
+        const ba = Buffer.from(String(a || ''));
+        const bb = Buffer.from(String(b || ''));
+        return ba.length === bb.length && crypto.timingSafeEqual(ba, bb);
+    }
+
+    // Sanitize a contact list received from a peer (federated login).
+    cleanList(obj) {
+        const out = {};
+        if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return out;
+        let n = 0;
+        for (const [k, v] of Object.entries(obj)) {
+            if (n >= this.max_list_entries) break;
+            const email = String(k).toLowerCase();
+            if (!this.isValidEmail(email)) continue;
+            out[email] = this.cleanName(v, email);
+            n++;
+        }
+        return out;
+    }
+
+    // Federated login brute-force guard (per account, home side).
+    fedAuthLocked(email) {
+        const f = this.fed_auth_failures.get(email);
+        if (!f) return false;
+        if (Date.now() - f.first > this.fed_auth_window_ms) {
+            this.fed_auth_failures.delete(email);
+            return false;
+        }
+        return f.count >= this.fed_auth_max_failures;
+    }
+
+    fedAuthFailed(email) {
+        const now = Date.now();
+        const f = this.fed_auth_failures.get(email);
+        if (!f || now - f.first > this.fed_auth_window_ms) this.fed_auth_failures.set(email, { count: 1, first: now });
+        else f.count++;
+    }
+
     // Notify everyone who has `email` in their FL (and isn't blocked by them)
     broadcastPresence(email, kind) {
         const onl = this.online.get(email);
@@ -847,25 +977,27 @@ class WTVMessenger {
     // who have them in FL, and keep stored FL display names current.
     applyRemotePresence(email, kind, displayName, peer) {
         email = (email || '').toLowerCase();
+        // Authenticated peers are trusted to speak for any user (a peer
+        // may host users from other servers). PRESENCE alone never grants
+        // hosting of OUR users: that needs AUTHVERIFY.
+        if (!this.isValidEmail(email)) {
+            this.log('PEER: ignoring presence for', email, 'from', peer.host);
+            return;
+        }
+        displayName = displayName ? this.cleanName(displayName, email) : '';
         if (kind === 'FLN') {
-            this.remote_presence.delete(email);
+            const r = this.remote_presence.get(email);
+            if (!r || r.peer === peer) this.remote_presence.delete(email);
         } else {
             this.remote_presence.set(email, { status: 'NLN', displayName: displayName || email, peer });
         }
-        // One of OUR users signed in at a peer (federated login): track
-        // where they're hosted and kick any local session (newest wins).
-        if (this.local_domains.includes(this.emailDomain(email))) {
-            if (kind === 'FLN') {
-                if (this.hosted_elsewhere.get(email) === peer) this.hosted_elsewhere.delete(email);
-            } else {
-                this.hosted_elsewhere.set(email, peer);
-                const local = this.online.get(email);
-                if (local) {
-                    this.send(local.socket, 'OUT');
-                    local.socket.end();
-                }
-            }
+        // One of OUR users signed out at the peer hosting them
+        if (kind === 'FLN' && this.isLocalEmail(email) && this.hosted_elsewhere.get(email) === peer) {
+            this.hosted_elsewhere.delete(email);
         }
+        // A peer user now signed in HERE (federated login): their home
+        // server's FLN for the session it just kicked is stale; ignore it.
+        if (kind === 'FLN' && this.fed_users.has(email) && this.online.has(email)) return;
         let storeChanged = false;
         for (const [otherEmail, other] of this.online.entries()) {
             const otherUser = this.lookupUser(otherEmail);
@@ -891,6 +1023,16 @@ class WTVMessenger {
         const cookie = crypto.randomBytes(8).toString('hex');
         const sb = { id, cookie, participants: new Map(), pending: new Map() };
         this.sb_sessions.set(id, sb);
+        // Reap sessions nobody ever joined (e.g. a client spamming XFR)
+        const reaper = setTimeout(() => {
+            if (sb.participants.size > 0 || this.sb_sessions.get(id) !== sb) return;
+            this.sb_sessions.delete(id);
+            if (sb.remote) {
+                this.s2s_sessions.delete(sb.remote.sessId);
+                sb.remote = null;
+            }
+        }, this.sb_idle_ms);
+        if (reaper.unref) reaper.unref();
         return sb;
     }
 
@@ -976,7 +1118,7 @@ class WTVMessenger {
                 const existing = [...sb.participants.keys()];
                 if (sb.remote) existing.push(sb.remote.remoteEmail);
                 existing.forEach((pEmail, i) => {
-                    const pUser = this.getUser(pEmail);
+                    const pUser = this.lookupUser(pEmail) || { displayName: pEmail };
                     const rName = this.remote_presence.get(pEmail);
                     this.send(socket, `IRO ${trid} ${i + 1} ${existing.length} ${pEmail} ${rName ? rName.displayName : pUser.displayName}`);
                 });
@@ -1052,6 +1194,11 @@ class WTVMessenger {
                 if (!st.session || !st.email) return;
                 const ackFlag = parts[2] || 'N';
                 const length = parseInt(parts[3], 10) || 0;
+                if (length < 0 || length > this.max_msg_length) {
+                    this.log('SB MSG too large, dropping', st.email, length);
+                    socket.destroy();
+                    return;
+                }
                 socket._msnPayloadNeeded = length;
                 socket._msnPendingMsg = (payload) => {
                     const sender = this.getUser(st.email);
@@ -1094,10 +1241,19 @@ class WTVMessenger {
     //   CHATOPEN <sessId> <from> <to> <b64fromName>   CHATACK <sessId> <OK|OFFLINE>
     //   CHATJOIN <sessId> <email> <b64name>
     //   CHATMSG <sessId> <from> <b64payload>   CHATCLOSE <sessId> <from>
-    //   AUTHREQ <reqId> <email> <challenge>   AUTHACK <reqId> <hash|DENY> [<canonicalEmail> <serial> <b64name> <b64listsJson>]
+    //   Federated login (host <-> home):
+    //     AUTHREQ <reqId> <email>            host -> home
+    //     AUTHCHAL <reqId> <challenge>       home -> host (relayed to client as USR MD5 S)
+    //     AUTHVERIFY <reqId> <md5response>   host -> home (client's answer)
+    //     AUTHACK <reqId> <OK|DENY> [<canonicalEmail> <serial> <b64name> <b64listsJson>]
     //   LISTADD <email> <list> <target> <b64name>   LISTREM <email> <list> <target>
-    //   SETNAME <email> <b64name>   LISTACK <email> <serial>
-    //   KICK <email>
+    //   SETNAME <email> <b64name>   LISTACK <email> <serial>   (host -> home, only for users it hosts)
+    //   KICK <email>                                            (home -> host, only for its own users)
+    // Trust model: authenticated peers are trusted (a misbehaving one is
+    // removed or re-keyed); clients are not. Even so, a peer never learns
+    // a user's password or a crackable hash of it — the home server
+    // checks federated logins itself, so a compromised peer cannot
+    // harvest the passwords of other servers' users.
     //   PING / PONG
 
     peerHmac(secret, nonce) {
@@ -1198,13 +1354,19 @@ class WTVMessenger {
                 }
             }
         }
-        // Fail federated logins waiting on this peer
+        // Fail federated logins waiting on this peer (host side)
         for (const [reqId, pend] of [...this.pending_fed_auth.entries()]) {
-            if (pend.peer !== peer) continue;
-            this.pending_fed_auth.delete(reqId);
-            clearTimeout(pend.timer);
-            this.send(pend.socket, `911 ${pend.trid}`);
-            pend.socket.end();
+            if (pend.peer === peer) this.failFedAuth(reqId, 'peer link down');
+        }
+        // Drop verifications this peer had in progress (home side)
+        for (const [reqId, h] of [...this.home_auth.entries()]) {
+            if (h.peer !== peer) continue;
+            clearTimeout(h.timer);
+            this.home_auth.delete(reqId);
+        }
+        // Our users hosted there are gone with the link; revoke the grant
+        for (const [email, p] of [...this.hosted_elsewhere.entries()]) {
+            if (p === peer) this.hosted_elsewhere.delete(email);
         }
     }
 
@@ -1221,7 +1383,7 @@ class WTVMessenger {
         }
         if (cmd === 'AUTH' && !st.outbound && !st.authed) {
             const given = (parts[1] || '').toLowerCase();
-            const peer = this.peers.find(p => this.peerHmac(p.secret, st.nonce) === given);
+            const peer = this.peers.find(p => this.safeEqual(this.peerHmac(p.secret, st.nonce), given));
             if (!peer) {
                 this.log('PEER AUTH failed from', socket.remoteAddress);
                 try { socket.write('ERR\r\n'); } catch (e) {}
@@ -1268,9 +1430,12 @@ class WTVMessenger {
             case 'ADDREQ': {
                 const from = (parts[1] || '').toLowerCase();
                 const to = (parts[2] || '').toLowerCase();
-                const fromName = this.b64d(parts[3] || '') || from;
-                if (!from || !to) break;
+                // `from` must be the peer's (or hosted by it); `to` ours
+                if (!this.isValidEmail(from) || !this.isValidEmail(to)) break;
+                if (!this.isLocalEmail(to)) break;
+                const fromName = this.cleanName(this.b64d(parts[3] || ''), from);
                 const tUser = this.getUser(to);
+                if (tUser.RL[from] === undefined && Object.keys(tUser.RL).length >= this.max_list_entries) break;
                 if (tUser.RL[from] === undefined) {
                     tUser.RL[from] = fromName;
                     tUser.serial++;
@@ -1286,8 +1451,9 @@ class WTVMessenger {
 
             case 'ADDACK': {
                 const to = (parts[2] || '').toLowerCase();
+                if (!this.isValidEmail(to)) break;
                 const ok = parts[3] === 'OK';
-                const toName = this.b64d(parts[4] || '');
+                const toName = this.b64d(parts[4] || '') ? this.cleanName(this.b64d(parts[4]), to) : '';
                 const status = parts[5] || '-';
                 if (ok && to && status === 'NLN') {
                     this.applyRemotePresence(to, 'NLN', toName, peer);
@@ -1311,9 +1477,10 @@ class WTVMessenger {
             case 'REMREQ': {
                 const from = (parts[1] || '').toLowerCase();
                 const to = (parts[2] || '').toLowerCase();
-                if (!from || !to) break;
-                const tUser = this.getUser(to);
-                if (tUser.RL[from] !== undefined) {
+                if (!this.isValidEmail(from) || !this.isValidEmail(to)) break;
+                if (!this.isLocalEmail(to)) break;
+                const tUser = this.lookupUser(to);
+                if (tUser && tUser.RL[from] !== undefined) {
                     delete tUser.RL[from];
                     tUser.serial++;
                     this.forwardListRem(to, 'RL', from);
@@ -1327,10 +1494,12 @@ class WTVMessenger {
                 const sessId = parts[1] || '';
                 const from = (parts[2] || '').toLowerCase();
                 const to = (parts[3] || '').toLowerCase();
-                const fromName = this.b64d(parts[4] || '') || from;
+                if (!/^[0-9a-z]{1,64}$/i.test(sessId)) break;
+                const fromName = this.cleanName(this.b64d(parts[4] || ''), from);
                 const tOnl = this.online.get(to);
-                if (!sessId || !from || !to || !tOnl) {
-                    if (sessId) this.peerSend(peer, `CHATACK ${sessId} OFFLINE`);
+                if (!this.isValidEmail(from) || !tOnl ||
+                    this.s2s_sessions.has(sessId) || this.isBlockedBy(to, from)) {
+                    this.peerSend(peer, `CHATACK ${sessId} OFFLINE`);
                     break;
                 }
                 const sb = this.createSBSession();
@@ -1346,7 +1515,7 @@ class WTVMessenger {
             case 'CHATACK': {
                 const sessId = parts[1] || '';
                 const sb = this.s2s_sessions.get(sessId);
-                if (!sb || !sb.pendingCal) break;
+                if (!sb || !sb.pendingCal || !sb.remote || sb.remote.peer !== peer) break;
                 const pending = sb.pendingCal;
                 sb.pendingCal = null;
                 if (parts[2] === 'OK') {
@@ -1362,9 +1531,10 @@ class WTVMessenger {
             case 'CHATJOIN': {
                 const sessId = parts[1] || '';
                 const email = (parts[2] || '').toLowerCase();
-                const name = this.b64d(parts[3] || '') || email;
                 const sb = this.s2s_sessions.get(sessId);
-                if (!sb || !email) break;
+                if (!sb || !sb.remote || sb.remote.peer !== peer) break;
+                if (!this.isValidEmail(email)) break;
+                const name = this.cleanName(this.b64d(parts[3] || ''), email);
                 for (const pSocket of sb.participants.values()) {
                     this.send(pSocket, `JOI ${email} ${name}`);
                 }
@@ -1375,7 +1545,8 @@ class WTVMessenger {
                 const sessId = parts[1] || '';
                 const from = (parts[2] || '').toLowerCase();
                 const sb = this.s2s_sessions.get(sessId);
-                if (!sb || !from) break;
+                if (!sb || !sb.remote || sb.remote.peer !== peer) break;
+                if (!this.isValidEmail(from)) break;
                 let payload;
                 try { payload = Buffer.from(parts[3] || '', 'base64'); } catch (e) { break; }
                 const r = this.remote_presence.get(from);
@@ -1393,7 +1564,8 @@ class WTVMessenger {
                 const sessId = parts[1] || '';
                 const from = (parts[2] || '').toLowerCase();
                 const sb = this.s2s_sessions.get(sessId);
-                if (!sb) break;
+                if (!sb || !sb.remote || sb.remote.peer !== peer) break;
+                if (!this.isValidEmail(from)) break;
                 sb.remote = null; // clear first so our disconnect doesn't echo
                 this.s2s_sessions.delete(sessId);
                 for (const pSocket of sb.participants.values()) {
@@ -1403,99 +1575,157 @@ class WTVMessenger {
             }
 
             case 'AUTHREQ': {
-                // Federated login: a peer asks us to verify one of OUR
-                // users signing in over there. We hash the challenge with
-                // the stored password locally and return only the hash,
-                // plus the user's lists for the host's session copy.
+                // Federated login, home side, step 1: a peer wants to sign
+                // in one of OUR users. Issue a fresh challenge of our own;
+                // the peer relays it to the client and returns the
+                // client's response in AUTHVERIFY, which we check here.
+                // We never hand a peer a hash of a challenge it chose.
                 const reqId = parts[1] || '';
                 const email = (parts[2] || '').toLowerCase();
-                const challenge = parts[3] || '';
-                if (!reqId) break;
-                if (!this.allow_federated_login || !email || !challenge) {
+                if (!/^[0-9a-f]{16}$/.test(reqId)) break;
+                const deny = (why) => {
+                    this.log('AUTHREQ: denied', email, 'for', peer.host, '(' + why + ')');
                     this.peerSend(peer, `AUTHACK ${reqId} DENY`);
-                    break;
-                }
+                };
+                if (!this.allow_federated_login) { deny('federated login disabled'); break; }
+                if (!this.isValidEmail(email) || !this.isLocalEmail(email)) { deny('not a local address'); break; }
+                if (this.home_auth.has(reqId)) { deny('duplicate request'); break; }
                 const acct = this.findAccountForLogin(email, true);
-                if (!acct || !acct.plainPw) {
+                if (!acct || !acct.plainPw) { deny('unknown account'); break; }
+                if (this.fedAuthLocked(acct.email)) { deny('too many failed attempts'); break; }
+                // Clients can open many connections: never let pending
+                // logins pile up. Evict the oldest (per account, then
+                // overall) instead of refusing, so a flood can't block
+                // real users from signing in.
+                const evict = (rid) => {
+                    const old = this.home_auth.get(rid);
+                    if (old) clearTimeout(old.timer);
+                    this.home_auth.delete(rid);
+                };
+                const mine = [...this.home_auth.entries()].filter(([, h]) => h.email === acct.email).map(([rid]) => rid);
+                while (mine.length >= 3) evict(mine.shift());
+                while (this.home_auth.size >= 256) evict(this.home_auth.keys().next().value);
+                const challenge = String(crypto.randomInt(100000000, 1000000000));
+                const timer = setTimeout(() => this.home_auth.delete(reqId), 30000);
+                this.home_auth.set(reqId, { peer, email: acct.email, pw: acct.plainPw, challenge, timer });
+                this.peerSend(peer, `AUTHCHAL ${reqId} ${challenge}`);
+                break;
+            }
+
+            case 'AUTHCHAL': {
+                // Host side, step 2: relay the home server's challenge.
+                const reqId = parts[1] || '';
+                const challenge = parts[2] || '';
+                const pend = this.pending_fed_auth.get(reqId);
+                if (!pend || pend.peer !== peer || pend.stage !== 'chal') break;
+                if (!/^[0-9]{1,32}$/.test(challenge)) { this.failFedAuth(reqId, 'bad challenge'); break; }
+                pend.stage = 'chalsent';
+                this.send(pend.socket, `USR ${pend.trid} MD5 S ${challenge}`);
+                break;
+            }
+
+            case 'AUTHVERIFY': {
+                // Home side, step 3: check the client's response. One
+                // attempt per challenge; repeated failures lock the
+                // account out of federated login for a while.
+                const reqId = parts[1] || '';
+                const response = (parts[2] || '').toLowerCase();
+                const h = this.home_auth.get(reqId);
+                if (!h || h.peer !== peer) break;
+                this.home_auth.delete(reqId);
+                clearTimeout(h.timer);
+                if (this.fedAuthLocked(h.email) || !this.safeEqual(response, this.md5(h.challenge + h.pw))) {
+                    this.fedAuthFailed(h.email);
+                    this.log('AUTHVERIFY: bad password for', h.email, 'via', peer.host);
                     this.peerSend(peer, `AUTHACK ${reqId} DENY`);
                     break;
                 }
-                const hash = this.md5(challenge + acct.plainPw);
-                const user = this.getUser(acct.email);
+                this.fed_auth_failures.delete(h.email);
+                // Verified: this peer now hosts the user (newest sign-in wins).
+                const local = this.online.get(h.email);
+                if (local) {
+                    this.send(local.socket, 'OUT');
+                    local.socket.end();
+                }
+                const prevHost = this.hosted_elsewhere.get(h.email);
+                if (prevHost && prevHost !== peer) this.peerSend(prevHost, `KICK ${h.email}`);
+                this.hosted_elsewhere.set(h.email, peer);
+                this.log('AUTHVERIFY: federated login ok for', h.email, 'hosted at', peer.host);
+                const user = this.getUser(h.email);
                 const lists = { FL: user.FL, AL: user.AL, BL: user.BL, RL: user.RL };
-                this.peerSend(peer, `AUTHACK ${reqId} ${hash} ${acct.email} ${user.serial} ${this.b64e(user.displayName)} ${this.b64e(JSON.stringify(lists))}`);
+                this.peerSend(peer, `AUTHACK ${reqId} OK ${h.email} ${user.serial} ${this.b64e(user.displayName)} ${this.b64e(JSON.stringify(lists))}`);
                 break;
             }
 
             case 'AUTHACK': {
+                // Host side, step 4: the home server's verdict.
                 const reqId = parts[1] || '';
                 const pend = this.pending_fed_auth.get(reqId);
-                if (!pend) break;
-                this.pending_fed_auth.delete(reqId);
-                clearTimeout(pend.timer);
-                if (!parts[2] || parts[2] === 'DENY') {
-                    this.log('USR: federated auth denied for', pend.email);
-                    this.send(pend.socket, `911 ${pend.trid}`);
-                    pend.socket.end();
+                if (!pend || pend.peer !== peer) break;
+                if (parts[2] !== 'OK') { this.failFedAuth(reqId, 'denied by home server'); break; }
+                if (pend.stage !== 'verify') { this.failFedAuth(reqId, 'out of order'); break; }
+                // The verified identity must belong to the home server
+                const email = (parts[3] || '').toLowerCase();
+                if (!this.isValidEmail(email) || this.peerForEmail(email) !== peer) {
+                    this.failFedAuth(reqId, 'bad identity');
                     break;
                 }
+                this.pending_fed_auth.delete(reqId);
+                clearTimeout(pend.timer);
                 const st = pend.socket._msn;
-                if (!st) break;
-                st.email = (parts[3] || pend.email).toLowerCase();
+                if (!st || pend.socket.destroyed) {
+                    // Client left mid-login: release the home's hosting grant
+                    this.peerSend(peer, `PRESENCE ${email} FLN ${this.b64e(email)}`);
+                    break;
+                }
+                let lists = {};
+                try { lists = JSON.parse(this.b64d(parts[6] || '')) || {}; } catch (e) { lists = {}; }
+                this.fed_users.set(email, {
+                    serial: Math.max(1, parseInt(parts[4], 10) || 1),
+                    displayName: this.cleanName(this.b64d(parts[5] || ''), email),
+                    FL: this.cleanList(lists.FL), AL: this.cleanList(lists.AL),
+                    BL: this.cleanList(lists.BL), RL: this.cleanList(lists.RL),
+                    home: peer
+                });
+                st.email = email;
                 st.session = null;
-                st.fedHome = pend.peer;
-                st.expectedHash = parts[2].toLowerCase();
-                st.challenge = pend.challenge;
-                let lists = { FL: {}, AL: {}, BL: {}, RL: {} };
-                try { lists = JSON.parse(this.b64d(parts[6] || '')); } catch (e) { /* keep empty lists */ }
-                st.pendingFedUser = {
-                    serial: parseInt(parts[4], 10) || 1,
-                    displayName: this.b64d(parts[5] || '') || st.email,
-                    FL: lists.FL || {}, AL: lists.AL || {}, BL: lists.BL || {}, RL: lists.RL || {},
-                    home: pend.peer
-                };
-                this.send(pend.socket, `USR ${pend.trid} MD5 S ${pend.challenge}`);
+                st.fedHome = peer;
+                this.log('USR: federated login ok for', email, '(home:', peer.host + ')');
+                this.finishLogin(pend.socket, pend.trid);
                 break;
             }
 
-            case 'LISTADD': {
-                // A peer hosting one of our users forwards a list change.
-                const email = (parts[1] || '').toLowerCase();
-                const list = parts[2] || '';
-                const target = (parts[3] || '').toLowerCase();
-                const name = this.b64d(parts[4] || '') || target;
-                if (!email || !target || !['FL', 'AL', 'BL', 'RL'].includes(list)) break;
-                const u = this.getUser(email);
-                u[list][target] = name;
-                u.serial++;
-                this.saveStore();
-                this.peerSend(peer, `LISTACK ${email} ${u.serial}`);
-                break;
-            }
-
-            case 'LISTREM': {
-                const email = (parts[1] || '').toLowerCase();
-                const list = parts[2] || '';
-                const target = (parts[3] || '').toLowerCase();
-                if (!email || !target || !['FL', 'AL', 'BL', 'RL'].includes(list)) break;
-                const u = this.getUser(email);
-                delete u[list][target];
-                u.serial++;
-                this.saveStore();
-                this.peerSend(peer, `LISTACK ${email} ${u.serial}`);
-                break;
-            }
-
+            case 'LISTADD':
+            case 'LISTREM':
             case 'SETNAME': {
+                // A peer hosting one of our users forwards a change to that
+                // user's lists or name. Only the user's current host sends
+                // these; anything else is stale (e.g. from a host that was
+                // just kicked by a newer sign-in) and is dropped.
                 const email = (parts[1] || '').toLowerCase();
-                const name = this.b64d(parts[2] || '');
-                if (!email || !name) break;
-                const u = this.getUser(email);
-                u.displayName = name;
+                if (!this.isLocalEmail(email) || this.hosted_elsewhere.get(email) !== peer) {
+                    this.log('PEER: refusing', cmd, 'for', email, 'from', peer.host);
+                    break;
+                }
+                const u = this.lookupUser(email);
+                if (!u) break;
+                if (cmd === 'SETNAME') {
+                    const name = this.cleanName(this.b64d(parts[2] || ''), '');
+                    if (!name) break;
+                    u.displayName = name;
+                } else {
+                    const list = parts[2] || '';
+                    const target = (parts[3] || '').toLowerCase();
+                    if (!this.isValidEmail(target) || !['FL', 'AL', 'BL', 'RL'].includes(list)) break;
+                    if (cmd === 'LISTADD') {
+                        if (u[list][target] === undefined && Object.keys(u[list]).length >= this.max_list_entries) break;
+                        u[list][target] = this.cleanName(this.b64d(parts[4] || ''), target);
+                    } else {
+                        delete u[list][target];
+                    }
+                }
                 u.serial++;
                 this.saveStore();
-                const onl = this.online.get(email);
-                if (onl) onl.displayName = name;
                 this.peerSend(peer, `LISTACK ${email} ${u.serial}`);
                 break;
             }
@@ -1504,16 +1734,18 @@ class WTVMessenger {
                 // Home persisted a forwarded change; sync the serial.
                 const email = (parts[1] || '').toLowerCase();
                 const fed = this.fed_users.get(email);
-                if (fed) fed.serial = parseInt(parts[2], 10) || fed.serial;
+                if (fed && fed.home === peer) fed.serial = parseInt(parts[2], 10) || fed.serial;
                 break;
             }
 
             case 'KICK': {
                 // The user's home server says a newer sign-in happened
-                // there; drop our hosted session for them.
+                // there; drop our hosted session for them. Only that
+                // user's home server may kick them.
                 const email = (parts[1] || '').toLowerCase();
                 const onl = this.online.get(email);
-                if (onl && this.fed_users.has(email)) {
+                const fed = this.fed_users.get(email);
+                if (onl && fed && fed.home === peer) {
                     this.log('KICK: dropping hosted session for', email);
                     this.send(onl.socket, 'OUT');
                     onl.socket.end();
