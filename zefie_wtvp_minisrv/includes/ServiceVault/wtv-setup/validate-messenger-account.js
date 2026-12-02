@@ -8,9 +8,14 @@ if (server.id === 'custom') {
     server = wtvshared.getCustomMessengerServer(custom_host);
 }
 const password = request_headers.query.password || "";
-const cancelled = (request_headers.query.Cancel !== undefined);
+// Cancel has its own action (wtv-setup:/messenger), so it only lands here
+// from a box that sends every submit button. Done wins when both are sent,
+// so a bad password still gets its error instead of a silent redirect.
+const cancelled = (request_headers.query.Cancel !== undefined && request_headers.query.Done === undefined);
 
-if (server.id === 'builtin') {
+if (cancelled) {
+    // nothing to check
+} else if (server.id === 'builtin') {
     // Built-in server: the Messenger address is locked to the user's minisrv
     // e-mail address. The local part is always the subscriber username, and the
     // domain must be one of this server's configured domains (full or short form).
@@ -40,7 +45,12 @@ if (server.id === 'builtin') {
     else if (server.domains.length > 0 && !server.domains.includes(email_domain)) errpage = wtvshared.doErrorPage(400, "Please choose one of the address forms shown and try again.");
 }
 
-if (!errpage) {
+// The built-in server never asks the box for this password (the service
+// hashes the MSNP challenge itself), so it is optional there: left empty,
+// the existing secret is kept, or one is generated.
+const password_optional = (server.id === 'builtin' && password.length === 0 && !request_headers.query.password_verify);
+
+if (!cancelled && !errpage && !password_optional) {
     if (password.length < 8) errpage = wtvshared.doErrorPage(400, "Your password includes at least 8 characters.");
     else if (password.length > 20) errpage = wtvshared.doErrorPage(400, "Your password includes less than 21 characters.");
     else if (password !== request_headers.query.password_verify) errpage = wtvshared.doErrorPage(400, "The passwords you entered did not match. Please check them any try again.");
@@ -54,7 +64,9 @@ Location: wtv-setup:/messenger`;
     headers = errpage[0];
     data = errpage[1];
 } else {
-    const encryptedpass = session_data.encryptPassword(password);
+    const encryptedpass = password_optional ?
+        (session_data.getSessionData("messenger_password") || session_data.encryptPassword(wtvshared.generateString(16))) :
+        session_data.encryptPassword(password);
 
     session_data.setSessionData("messenger_server", server.id);
     if (server.id === 'custom') session_data.setSessionData("messenger_custom_host", custom_host);

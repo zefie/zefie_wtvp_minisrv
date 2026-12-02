@@ -144,7 +144,7 @@ the next time you connect to WebTV.
 <tr>
 <td align=left>
 ${address_form}
-Password (8 or more characters)
+Password (8 or more characters${(selected_server.id === 'builtin') ? ", optional" : ""})
 <INPUT noSubmit name="password" id="password" Value=""
 bgcolor=#444444 text=#ffdd33 cursor=#cc9933
 TYPE="password" ASCIIONLY
