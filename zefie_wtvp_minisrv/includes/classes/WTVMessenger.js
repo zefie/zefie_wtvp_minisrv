@@ -1,4 +1,4 @@
-// WTVMessenger.js — MSNP3 Messenger server for minisrv (v0.3.0, with federation)
+// WTVMessenger.js — MSNP3 Messenger server for minisrv (v0.3.1, with federation)
 // Serves the Messenger client built into the WebTV app ROM (Blim),
 // so minisrv can run its own Messenger service instead of relying on Escargot.
 //
@@ -92,7 +92,7 @@ class WTVMessenger {
         this.service_config = minisrv_config.services[service_name] || {};
         this.wtvshared = wtvshared;
         this.ssid_sessions = ssid_sessions || [];
-        this.version = '0.3.0';
+        this.version = '0.3.1';
         this.debug = this.service_config.debug || false;
 
         this.port = this.service_config.port || 1863;
@@ -129,11 +129,50 @@ class WTVMessenger {
             domains: (p.domains || []).map(d => String(d).toLowerCase()),
             host: p.host,
             port: p.port || 1865,
-            secret: p.secret || ''
+            secret: p.secret || '',
+            _retryAttempt: 0,   // outbound reconnect backoff step
+            _authWarned: false  // "auth rejected" warning already logged this streak
         })).filter(p => p.host && p.domains.length > 0);
         const cfg = minisrv_config.config || {};
         this.local_domains = [cfg.domain_name, cfg.service_name]
             .filter(Boolean).map(d => String(d).toLowerCase());
+
+        // Peer-link abuse guards: a misconfigured peer (wrong secret,
+        // wrong port, pointing at itself) must not spam either server.
+        this.peer_retry_delays = [10000, 30000, 60000, 120000, 300000]; // outbound reconnect backoff, capped at 5 min
+        this.peer_auth_timeout_ms = this.service_config.peer_auth_timeout_ms || 10000; // inbound peer must auth within this
+        this.peer_auth_failures = new Map(); // ip -> { count, first } inbound AUTH failures
+        this.peer_auth_fail_max = 10;        // failures inside the window -> temp-block
+        this.peer_auth_fail_window_ms = 5 * 60 * 1000;
+        this.peer_auth_block_ms = 5 * 60 * 1000;
+        this.peer_blocked_until = new Map(); // ip -> timestamp (temp-blocked from peer port)
+
+        // Startup sanity check on the peer config: warn loudly (not just
+        // in debug) so a bad entry is obvious instead of a log flood.
+        if (this.peer_port === this.port || this.peer_port === this.sb_port) {
+            console.log(` * MSN: WARNING peer_port ${this.peer_port} collides with the NS/SB port — federation will not work`);
+        }
+        const claimedDomains = new Map();
+        for (const peer of this.peers) {
+            const label = `${peer.host}:${peer.port}`;
+            if (!peer.secret) console.log(` * MSN: WARNING peer ${label} has no secret — peer auth will always fail`);
+            if (!Number.isInteger(peer.port) || peer.port < 1 || peer.port > 65535) {
+                console.log(` * MSN: WARNING peer ${label} has an invalid port`);
+            }
+            const loopback = ['127.0.0.1', 'localhost', '::1'].includes(String(peer.host).toLowerCase());
+            if ((loopback || peer.host === this.advertise_host) && peer.port === this.peer_port) {
+                console.log(` * MSN: WARNING peer ${label} points at this server's own peer port`);
+            }
+            for (const d of peer.domains) {
+                if (this.local_domains.includes(d)) {
+                    console.log(` * MSN: WARNING peer ${label} claims local domain "${d}" — routing will be confused`);
+                } else if (claimedDomains.has(d)) {
+                    console.log(` * MSN: WARNING domain "${d}" is claimed by two peers (${claimedDomains.get(d)} and ${label})`);
+                } else {
+                    claimedDomains.set(d, label);
+                }
+            }
+        }
         this.peer_conns = new Map();      // peer object -> { socket, authed }
         this.remote_presence = new Map(); // email -> { status, displayName, peer }
         this.s2s_sessions = new Map();    // s2s sessionId -> local SB session
@@ -1303,8 +1342,19 @@ class WTVMessenger {
     startPeerServer() {
         this.peer_server = net.createServer((socket) => {
             if (this.dropIfBlocked(socket, 'PEER')) return;
+            const ip = this.cleanIP(socket);
+            const blockedUntil = this.peer_blocked_until.get(ip) || 0;
+            if (blockedUntil > Date.now()) { socket.destroy(); return; } // temp-blocked: too many AUTH failures
             const nonce = crypto.randomBytes(16).toString('hex');
             socket._peer = { peer: null, authed: false, nonce };
+            // Unauthenticated peer connections get a short leash.
+            socket._peer.authTimer = setTimeout(() => {
+                if (socket._peer && !socket._peer.authed) {
+                    this.log('PEER auth timeout from', socket.remoteAddress);
+                    socket.destroy();
+                }
+            }, this.peer_auth_timeout_ms);
+            if (socket._peer.authTimer.unref) socket._peer.authTimer.unref();
             this.log('PEER CONNECT from', socket.remoteAddress);
             try { socket.write(`CHAL ${nonce}\r\n`); } catch (e) {}
             this.attachPeerLineReader(socket, (line) => this.handlePeerLine(socket, line));
@@ -1321,14 +1371,30 @@ class WTVMessenger {
         this.attachPeerLineReader(socket, (line) => this.handlePeerLine(socket, line));
         socket.on('close', () => {
             this.handlePeerDisconnect(socket);
-            setTimeout(() => this.connectToPeer(peer), 10000);
+            const st = socket._peer;
+            if (st && st.gotErr) {
+                // The remote rejected our AUTH: that's a secret/config
+                // problem, not a transient drop. Back off hard and say
+                // so once instead of hammering every few seconds.
+                if (!peer._authWarned) {
+                    console.log(` * MSN: WARNING peer auth rejected by ${peer.host}:${peer.port} — check the peer secret/config on both servers; retrying every 5 min`);
+                    peer._authWarned = true;
+                }
+                peer._retryAttempt = this.peer_retry_delays.length - 1;
+            }
+            const delay = this.peer_retry_delays[Math.min(peer._retryAttempt, this.peer_retry_delays.length - 1)];
+            peer._retryAttempt = Math.min(peer._retryAttempt + 1, this.peer_retry_delays.length - 1);
+            if (delay > this.peer_retry_delays[0]) this.log('PEER reconnect to', peer.host, 'in', Math.round(delay / 1000) + 's');
+            setTimeout(() => this.connectToPeer(peer), delay);
         });
         socket.on('error', (err) => this.log('PEER outbound error:', err.message));
     }
 
     handlePeerDisconnect(socket) {
         const st = socket._peer;
-        if (!st || !st.peer) return;
+        if (!st) return;
+        if (st.authTimer) { clearTimeout(st.authTimer); st.authTimer = null; }
+        if (!st.peer) return;
         const peer = st.peer;
         const conn = this.peer_conns.get(peer);
         if (conn && conn.socket === socket) this.peer_conns.delete(peer);
@@ -1381,15 +1447,45 @@ class WTVMessenger {
             try { socket.write(`AUTH ${this.peerHmac(st.peer.secret, parts[1] || '')}\r\n`); } catch (e) {}
             return;
         }
+        if (cmd === 'ERR' && st.outbound && !st.authed) {
+            st.gotErr = true; // remote rejected our AUTH (bad secret/config)
+            try { socket.end(); } catch (e) {}
+            return;
+        }
         if (cmd === 'AUTH' && !st.outbound && !st.authed) {
             const given = (parts[1] || '').toLowerCase();
             const peer = this.peers.find(p => this.safeEqual(this.peerHmac(p.secret, st.nonce), given));
             if (!peer) {
-                this.log('PEER AUTH failed from', socket.remoteAddress);
+                const ip = this.cleanIP(socket);
+                const now = Date.now();
+                // Forget expired entries so scanners hitting the peer port
+                // from many IPs can't grow these maps without bound.
+                if (this.peer_auth_failures.size + this.peer_blocked_until.size > 1024) {
+                    for (const [k, r] of this.peer_auth_failures) {
+                        if (now - r.first > this.peer_auth_fail_window_ms) this.peer_auth_failures.delete(k);
+                    }
+                    for (const [k, until] of this.peer_blocked_until) {
+                        if (until <= now) this.peer_blocked_until.delete(k);
+                    }
+                }
+                let rec = this.peer_auth_failures.get(ip);
+                if (!rec || now - rec.first > this.peer_auth_fail_window_ms) {
+                    rec = { count: 0, first: now };
+                    this.peer_auth_failures.set(ip, rec);
+                }
+                rec.count++;
+                if (rec.count === 1) this.log('PEER AUTH failed from', socket.remoteAddress);
+                if (rec.count >= this.peer_auth_fail_max) {
+                    this.peer_blocked_until.set(ip, now + this.peer_auth_block_ms);
+                    this.peer_auth_failures.delete(ip);
+                    console.log(` * MSN: WARNING too many peer AUTH failures from ${ip} — ignoring peer connections from it for 5 min`);
+                }
                 try { socket.write('ERR\r\n'); } catch (e) {}
                 socket.end();
                 return;
             }
+            if (st.authTimer) { clearTimeout(st.authTimer); st.authTimer = null; }
+            this.peer_auth_failures.delete(this.cleanIP(socket));
             st.peer = peer;
             st.authed = true;
             this.peer_conns.set(peer, { socket, authed: true });
@@ -1400,6 +1496,8 @@ class WTVMessenger {
         }
         if (cmd === 'OK' && st.outbound && !st.authed) {
             st.authed = true;
+            st.peer._retryAttempt = 0;   // healthy link: reset reconnect backoff
+            st.peer._authWarned = false;
             this.peer_conns.set(st.peer, { socket, authed: true });
             this.log('PEER AUTH ok (outbound):', st.peer.host);
             this.peerPresenceSnapshot(socket);
