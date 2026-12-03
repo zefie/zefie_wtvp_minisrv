@@ -12,6 +12,8 @@
  *
  *   node tools/log_analyzer.js --live https://host:1699/admin/api [logfiles...] [options]
  *
+ *   node tools/log_analyzer.js --docker minisrv [--live ...] [logfiles...] [options]
+ *
  * Options:
  *   -p, --port <n>      Web UI port (default 8093)
  *   -H, --host <addr>   Bind address (default 127.0.0.1)
@@ -27,6 +29,25 @@
  *   --ca <file>         PEM certificate to trust (e.g. minisrv's self-signed cert)
  *   --insecure          Skip TLS certificate verification (not recommended)
  *   --poll <seconds>    Live poll interval (default 2)
+ *
+ *   The admin API only holds the last pc_admin.api.log_buffer_lines lines, so
+ *   it shows a piece of the history. For the full picture use --docker.
+ *
+ * Docker mode (read the container's full log with the docker CLI, then follow it):
+ *   --docker <name>     Container name or ID. On first launch the whole log is
+ *                       downloaded into a local cache (can take a while); later
+ *                       launches only fetch what is newer. Without --live the
+ *                       log is then followed with docker; with --live, docker
+ *                       is only used at startup and new lines come from the
+ *                       admin API (lines both already have are dropped).
+ *                       With an ssh:// host, ssh may ask for your key
+ *                       passphrase or password at startup.
+ *   --docker-host <url> Docker daemon to use, e.g. ssh://user@server (docker -H)
+ *   --docker-context <name>  docker context to use instead of --docker-host
+ *   --docker-cache <file>    Cache file (default: <tmp>/minisrv-log-analyzer/docker-cache/...)
+ *   --docker-refresh    Discard the cache and download the full log again
+ *   --docker-bin <path> docker executable (default "docker")
+ *
  *   -h, --help          Show this help
  *
  * Timestamps: minisrv itself does not timestamp console output. If the log was
@@ -45,6 +66,7 @@ const readline = require('readline');
 const zlib = require('zlib');
 const os = require('os');
 const crypto = require('crypto');
+const { spawn } = require('child_process');
 
 // ---------------------------------------------------------------- arguments
 
@@ -60,7 +82,7 @@ function die(msg) {
 }
 
 function parseArgs(argv) {
-    const o = { files: [], port: 8093, host: '127.0.0.1', json: false, auth: null, year: new Date().getFullYear(), live: null, key: process.env.MINISRV_ADMIN_API_KEY || null, ca: null, insecure: false, poll: 2 };
+    const o = { files: [], port: 8093, host: '127.0.0.1', json: false, auth: null, year: new Date().getFullYear(), live: null, key: process.env.MINISRV_ADMIN_API_KEY || null, ca: null, insecure: false, poll: 2, docker: null, dockerHost: null, dockerContext: null, dockerCache: null, dockerRefresh: false, dockerBin: 'docker' };
     for (let i = 0; i < argv.length; i++) {
         const a = argv[i];
         const next = () => {
@@ -79,6 +101,12 @@ function parseArgs(argv) {
             case '--ca': o.ca = fs.readFileSync(next()); break;
             case '--insecure': o.insecure = true; break;
             case '--poll': o.poll = Math.max(0.5, parseFloat(next()) || 2); break;
+            case '--docker': o.docker = next(); break;
+            case '--docker-host': o.dockerHost = next(); break;
+            case '--docker-context': o.dockerContext = next(); break;
+            case '--docker-cache': o.dockerCache = next(); break;
+            case '--docker-refresh': o.dockerRefresh = true; break;
+            case '--docker-bin': o.dockerBin = next(); break;
             case '-h': case '--help': usage(); process.exit(0); break;
             default:
                 if (a.startsWith('-')) die(`Unknown option ${a} (see --help)`);
@@ -306,6 +334,8 @@ const SEC_LINE_RULES = [
     }
 ];
 
+const ADMIN_API_PATH = /^\/admin\/api(?:[?#]|$)/i;
+
 const REQUEST_CATS = new Set(['crash', 'script', 'server-error', 'proxy', 'filesystem', 'error']);
 
 // Admin issue classification for lines not recognized above.
@@ -340,6 +370,7 @@ class Analyzer {
         this.fileList = [];
         this.uploadDir = path.join(os.tmpdir(), 'minisrv-log-analyzer');
         this.live = null; // { url, lines: [], base, seq, instance, connected, error, stats, ... }
+        this.docker = null; // { container, cache, connected, error, version, ... } (lines live in the cache file)
         this.maxLiveLines = 1000000;
         this.reset();
     }
@@ -381,6 +412,24 @@ class Analyzer {
             this.lines += rec.lines;
             this.endFile();
         }
+        if (this.docker) {
+            // docker cache file: parsed after the regular files; followed lines are appended by appendDocker()
+            const D = this.docker;
+            const rec = { idx: this.files.length, path: D.cache, name: 'docker: ' + D.container, size: 0, mtime: 0, lines: 0, docker: true };
+            this.files.push(rec);
+            try { rec.size = fs.statSync(D.cache).size; } catch (e) { /* not downloaded yet */ }
+            this.beginFile(rec.idx);
+            if (rec.size) {
+                try {
+                    rec.lines = await forEachLine(D.cache, (line, ln) => this.line(line, ln));
+                } catch (e) {
+                    rec.error = e.message;
+                    this.errors.push(`${D.cache}: ${e.message}`);
+                }
+            }
+            this.lines += rec.lines;
+            this.dockerRec = rec;
+        }
         if (this.live) {
             // live source is always parsed last so its parser state stays current for appended lines
             const L = this.live;
@@ -410,6 +459,16 @@ class Analyzer {
             L.lines.splice(0, drop);
             L.base += drop;
         }
+        if (this.events.length > 4000000) this.events.splice(0, 800000);
+    }
+
+    /** Parse lines that DockerSource just appended to the cache file. */
+    appendDocker(lines, bytes) {
+        const rec = this.dockerRec;
+        if (!rec || rec.error) return;
+        for (const line of lines) this.line(line, ++rec.lines);
+        this.lines += lines.length;
+        rec.size += bytes;
         if (this.events.length > 4000000) this.events.splice(0, 800000);
     }
 
@@ -615,7 +674,10 @@ class Analyzer {
             const e = this.ev('req', ln, t, { url: m[4], svc: m[2], kind: 'pc', enc: !!m[1], ssid: '', ip: '' });
             this.bindSock(e, m[5]);
             this.rememberReq(e);
-            for (const r of checkUrl(e.url, true)) this.addSec(ln, t, { rule: r.id, sev: r.sev, label: r.label, cat: 'probe' }, e);
+            const hits = checkUrl(e.url, true);
+            for (const r of hits) this.addSec(ln, t, { rule: r.id, sev: r.sev, label: r.label, cat: 'probe' }, e);
+            // PC admin API polling (e.g. this tool's --live mode) is not traffic: hidden unless it fails or looks like an attack
+            if (!hits.length && ADMIN_API_PATH.test(e.url)) e.internal = true;
             return;
         }
         if ((m = /^\s?\* Incoming (\S+) request on (\d+) from (\S+) to (\S+)/.exec(msg))) {
@@ -637,7 +699,10 @@ class Analyzer {
         }
         if ((m = /Cleaning up disconnected socket (\d+) \((\d+) bytes read, (\d+) bytes written\) \(([^)]*)\)/.exec(msg))) {
             const ip = normIp(m[4]);
-            this.ev('conn', ln, t, { ip, rd: +m[2], wr: +m[3] });
+            const c = this.ev('conn', ln, t, { ip, rd: +m[2], wr: +m[3] });
+            // connection only carried successful admin API polls: hide it along with them
+            const pend = st.pending.get(m[1]);
+            if (pend && pend.length && pend.every((e) => e.ty === 'req' && e.internal)) c.internalOf = pend;
             this.learnIp(m[1], ip, true);
             return;
         }
@@ -649,6 +714,14 @@ class Analyzer {
                 d.msg = msg.trim().slice(0, 500);
                 let req = null;
                 if (d.sock && st.lastReq && st.lastReq.sock === String(d.sock)) req = st.lastReq;
+                if (!req && d.rule === 'admin-api-denied') {
+                    // the rejected admin API request counts as traffic again (but is not hack-flagged)
+                    const rr = this.recentReq(ln);
+                    if (rr && rr.internal) {
+                        rr.failed = true;
+                        if (!rr.ip && d.ip) this.learnIp(rr.sock, d.ip, false);
+                    }
+                }
                 const e = this.addSec(ln, t, d, req);
                 if (d.url && d.rule !== 'proxy-private') {
                     for (const u of checkUrl(d.url, false)) {
@@ -746,7 +819,13 @@ class Analyzer {
     // ------------------------------------------------------------ report
 
     report(F) {
-        const evs = F.error ? [] : this.events.filter((e) => this.match(e, F));
+        let adminApiHidden = 0;
+        const evs = F.error ? [] : this.events.filter((e) => {
+            if (!this.match(e, F)) return false;
+            if (e.ty === 'req' && e.internal && !e.failed && !(e.st >= 400)) { adminApiHidden++; return false; }
+            if (e.ty === 'conn' && e.internalOf && e.internalOf.every((r) => !r.failed && !(r.st >= 400))) return false;
+            return true;
+        });
         const reqs = [], secs = [], errs = [], conns = [];
         for (const e of evs) {
             if (e.ty === 'req') reqs.push(e);
@@ -934,7 +1013,7 @@ class Analyzer {
             meta: {
                 files: this.files, runs: runStats.map((r) => ({ id: r.id, file: r.file, f: r.f, startLn: r.startLn, endLn: r.endLn, startT: r.startT, endT: r.endT, title: r.title, endReason: r.endReason, req: r.req, sec: r.sec, err: r.err, crash: r.crash })),
                 hasTime: this.minT != null, minT: this.minT, maxT: this.maxT, lines: this.lines, events: this.events.length, matched: evs.length,
-                parseMs: this.parseMs, unclassifiedCount: this.unclassifiedCount, filterError: F.error || null, parseErrors: this.errors,
+                parseMs: this.parseMs, unclassifiedCount: this.unclassifiedCount, adminApiHidden, filterError: F.error || null, parseErrors: this.errors,
                 range: tsRange
             },
             kpi: {
@@ -1042,13 +1121,13 @@ class Analyzer {
 
     changed() {
         for (const rec of this.files) {
-            if (rec.live) continue;
+            if (rec.live || rec.docker) continue;
             try {
                 const s = fs.statSync(rec.path);
                 if (s.size !== rec.size || s.mtimeMs !== rec.mtime) return true;
             } catch (e) { if (!rec.error) return true; }
         }
-        return this.files.length !== this.fileList.length + (this.live ? 1 : 0);
+        return this.files.length !== this.fileList.length + (this.live ? 1 : 0) + (this.docker ? 1 : 0);
     }
 }
 
@@ -1094,12 +1173,45 @@ class LiveSource {
         this.an = an;
         this.opts = opts;
         this.exclusive = exclusive;
+        this.overlap = null; // end of the docker download: { endMs, tail } (see DockerSource.overlapWindow)
         const u = new URL(opts.live);
-        an.live = { url: u.origin + u.pathname, host: u.host, lines: [], base: 0, seq: 0, instance: null, connected: false, error: null, warning: null, restarts: 0, gaps: 0, updated: null, version: 0, stats: null, statsAt: 0 };
+        an.live = { url: u.origin + u.pathname, host: u.host, lines: [], base: 0, seq: 0, instance: null, connected: false, error: null, warning: null, restarts: 0, gaps: 0, firstSeq: null, skipped: 0, updated: null, version: 0, stats: null, statsAt: 0 };
+    }
+
+    /**
+     * The first catch-up overlaps the end of the docker download. Find the docker download's last line in
+     * the API's lines (same text, close in time, preceded by the same lines) and keep only what follows it.
+     * Capture times and docker timestamps of a line differ by a few ms, so time alone can't split them.
+     */
+    dropOverlap(lines) {
+        const { endMs, tail } = this.overlap;
+        const last = tail[tail.length - 1];
+        const want = new Map();
+        for (const m of tail) want.set(m, (want.get(m) || 0) + 1);
+        let best = -1, bestScore = -1, bestDt = Infinity;
+        for (let j = 0; j < lines.length; j++) {
+            const e = lines[j];
+            if (e.l !== last || Math.abs(e.t - endMs) > DOCKER_OVERLAP_MS) continue;
+            // how many of the docker download's last lines precede this one (as a multiset: docker may
+            // interleave stdout and stderr slightly differently)
+            const left = new Map(want);
+            let score = 0;
+            for (let i = j; i >= 0 && i > j - tail.length; i--) {
+                const n = left.get(lines[i].l);
+                if (n) { score++; left.set(lines[i].l, n - 1); }
+            }
+            const dt = Math.abs(e.t - endMs);
+            if (score > bestScore || (score === bestScore && dt < bestDt)) { best = j; bestScore = score; bestDt = dt; }
+        }
+        // not found (e.g. the download ended long ago): keep what was captured after it ended
+        const out = best >= 0 ? lines.slice(best + 1) : lines.filter((e) => e.t > endMs);
+        this.an.live.skipped += lines.length - out.length;
+        return out;
     }
 
     async pollOnce() {
         const L = this.an.live;
+        const first = []; // with this.overlap: the whole first catch-up, deduplicated against docker at once
         try {
             for (let loops = 0; loops < 50; loops++) {
                 const r = await apiGet(this.opts, { cmd: 'log', since: L.instance ? L.seq : 0, limit: 5000 });
@@ -1110,16 +1222,29 @@ class LiveSource {
                     L.seq = 0;
                     continue;
                 }
+                if (L.firstSeq == null && r.lines.length) L.firstSeq = r.lines[0].s;
                 L.instance = r.instance;
                 if (r.gap) L.gaps++;
                 L.warning = r.capturing ? null : 'minisrv is not capturing console output: restart it after enabling pc_admin.api';
-                if (r.lines.length) {
+                if (r.lines.length && this.overlap) {
+                    first.push(...r.lines);
+                    L.seq = r.lines[r.lines.length - 1].s;
+                } else if (r.lines.length) {
                     await this.exclusive(() => this.an.appendLive(r.lines));
                     L.seq = r.lines[r.lines.length - 1].s;
                     L.updated = Date.now();
                     L.version++;
                 }
                 if (!r.more) break;
+            }
+            if (this.overlap) {
+                const fresh = this.dropOverlap(first);
+                this.overlap = null; // caught up: everything from here on is newer than the docker download
+                if (fresh.length) {
+                    await this.exclusive(() => this.an.appendLive(fresh));
+                    L.updated = Date.now();
+                    L.version++;
+                }
             }
             L.connected = true;
             L.error = null;
@@ -1154,7 +1279,238 @@ class LiveSource {
 function liveMeta(an) {
     const L = an.live;
     if (!L) return null;
-    return { url: L.url, host: L.host, connected: L.connected, error: L.error, warning: L.warning, statsError: L.statsError || null, restarts: L.restarts, gaps: L.gaps, updated: L.updated, version: L.version, seq: L.seq, lines: L.lines.length };
+    return { url: L.url, host: L.host, connected: L.connected, error: L.error, warning: L.warning, statsError: L.statsError || null, restarts: L.restarts, gaps: L.gaps, firstSeq: L.firstSeq, skipped: L.skipped, updated: L.updated, version: L.version, seq: L.seq, lines: L.lines.length };
+}
+
+// ---------------------------------------------------------------- docker source (docker logs)
+
+// `docker logs -t` prefix: RFC3339Nano in UTC, trailing zeros of the fraction trimmed
+// how far admin API capture times and docker timestamps of the same line may be apart
+const DOCKER_OVERLAP_MS = 3000;
+
+const RE_DOCKER_TS = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?Z /;
+
+/** Sortable key of a docker log line's timestamp (fraction padded to 9 digits), or null. */
+function dockerKey(line) {
+    const m = RE_DOCKER_TS.exec(line);
+    return m ? m[1] + '.' + (m[2] || '').padEnd(9, '0') : null;
+}
+
+/**
+ * Reads a container's log with the docker CLI (which honors DOCKER_HOST, -H ssh://... and contexts).
+ * The full history is downloaded once into a cache file; later launches and the follow stream only
+ * ask docker for lines since the newest cached timestamp and drop the overlap.
+ */
+class DockerSource {
+    constructor(an, opts, exclusive, info) {
+        this.an = an;
+        this.opts = opts;
+        this.exclusive = exclusive;
+        this.info = info;
+        const where = opts.dockerContext || opts.dockerHost || '';
+        const name = (where ? where + '_' : '') + opts.docker;
+        this.cache = opts.dockerCache ? path.resolve(opts.dockerCache)
+            : path.join(os.tmpdir(), 'minisrv-log-analyzer', 'docker-cache', name.replace(/[^\w.-]+/g, '_').slice(-120) + '.log');
+        this.maxKey = null;     // newest timestamp in the cache
+        this.atMax = new Map(); // lines (with counts) in the cache carrying maxKey, to skip when docker repeats them
+        this.fd = null;
+        this.proc = null;
+        an.docker = { container: opts.docker, where: where || 'local', cache: this.cache, connected: false, error: null, updated: null, version: 0, reconnects: 0, downloaded: 0, startedFresh: false };
+    }
+
+    dockerArgs(extra) {
+        const g = [];
+        if (this.opts.dockerHost) g.push('-H', this.opts.dockerHost);
+        if (this.opts.dockerContext) g.push('--context', this.opts.dockerContext);
+        return [...g, 'logs', '-t', ...extra, this.opts.docker];
+    }
+
+    track(key, line) {
+        if (this.maxKey == null || key > this.maxKey) { this.maxKey = key; this.atMax = new Map(); }
+        if (key === this.maxKey) this.atMax.set(line, (this.atMax.get(line) || 0) + 1);
+    }
+
+    /** Create/repair the cache file and learn its newest timestamp. Returns its size. */
+    prepareCache() {
+        fs.mkdirSync(path.dirname(this.cache), { recursive: true });
+        if (this.opts.dockerRefresh) { try { fs.unlinkSync(this.cache); } catch (e) { /* none */ } }
+        this.fd = fs.openSync(this.cache, 'a+');
+        let size = fs.fstatSync(this.fd).size;
+        if (!size) return 0;
+        const len = Math.min(size, 1024 * 1024);
+        const buf = Buffer.alloc(len);
+        fs.readSync(this.fd, buf, 0, len, size - len);
+        let text = buf.toString('utf8');
+        const nl = text.lastIndexOf('\n');
+        if (nl !== text.length - 1) {
+            // interrupted while writing: drop the partial last line
+            const keep = size - Buffer.byteLength(text.slice(nl + 1));
+            fs.ftruncateSync(this.fd, keep);
+            size = keep;
+            text = text.slice(0, nl + 1);
+        }
+        const lines = text.split('\n');
+        lines.pop();
+        if (len < size) lines.shift(); // first line of the tail window may be cut
+        for (const line of lines) {
+            const key = dockerKey(line);
+            if (key) this.track(key, line);
+        }
+        return size;
+    }
+
+    /**
+     * Run `docker logs -t [-f] [--since newest]` and hand new lines (overlap removed, roughly time
+     * ordered: docker writes the container's stdout and stderr to separate pipes) to onBatch.
+     */
+    stream(follow, onBatch) {
+        return new Promise((resolve) => {
+            const extra = follow ? ['-f'] : [];
+            if (this.maxKey) extra.push('--since', this.maxKey + 'Z');
+            const boundary = this.maxKey, skip = new Map(this.atMax);
+            let batch = [], timer = null, errText = '', spawnErr = null;
+            const flush = () => {
+                clearTimeout(timer);
+                timer = null;
+                if (!batch.length) return;
+                const b = batch;
+                batch = [];
+                b.sort((x, y) => (x.key < y.key ? -1 : x.key > y.key ? 1 : 0));
+                for (const x of b) this.track(x.key, x.line);
+                onBatch(b);
+            };
+            const take = (line, isErr) => {
+                const key = dockerKey(line);
+                if (key == null) {
+                    // without a timestamp it's the docker CLI talking, not the container
+                    if (isErr && line.trim()) errText = (errText + line.trim() + ' ').slice(-1000);
+                    return;
+                }
+                if (boundary) {
+                    if (key < boundary) return;
+                    if (key === boundary) {
+                        const n = skip.get(line);
+                        if (n) { if (n > 1) skip.set(line, n - 1); else skip.delete(line); return; }
+                    }
+                }
+                batch.push({ key, line });
+                if (batch.length >= 5000) flush();
+                else if (!timer) timer = setTimeout(flush, follow ? 250 : 1000);
+            };
+            let proc;
+            try {
+                // the startup download shares our terminal so ssh (docker -H ssh://...) can ask for a key passphrase or
+                // password. The follow stream runs while the terminal is in raw mode for Ctrl+C/q, so it must never
+                // prompt: no console on Windows, no controlling terminal elsewhere (ssh then fails instead of asking).
+                proc = spawn(this.opts.dockerBin, this.dockerArgs(extra), follow
+                    ? { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, detached: process.platform !== 'win32' }
+                    : { stdio: ['inherit', 'pipe', 'pipe'] });
+            } catch (e) {
+                return resolve({ code: null, error: e.message });
+            }
+            this.proc = proc;
+            proc.on('spawn', () => { if (follow) this.an.docker.connected = true; });
+            readline.createInterface({ input: proc.stdout, crlfDelay: Infinity }).on('line', (l) => take(l, false));
+            readline.createInterface({ input: proc.stderr, crlfDelay: Infinity }).on('line', (l) => take(l, true));
+            proc.on('error', (e) => { spawnErr = e.code === 'ENOENT' ? `docker CLI "${this.opts.dockerBin}" not found (install it or pass --docker-bin)` : e.message; });
+            proc.on('close', (code) => {
+                this.proc = null;
+                flush();
+                const error = spawnErr || (code ? (errText.trim() || `docker logs exited with code ${code}`) : null);
+                resolve({ code, error });
+            });
+        });
+    }
+
+    /** The time of the cache's newest line and its last 20 messages, for LiveSource.dropOverlap. */
+    overlapWindow() {
+        if (!this.maxKey) return null;
+        const size = fs.fstatSync(this.fd).size;
+        const len = Math.min(size, 256 * 1024);
+        const buf = Buffer.alloc(len);
+        fs.readSync(this.fd, buf, 0, len, size - len);
+        const lines = buf.toString('utf8').split('\n');
+        if (len < size) lines.shift();
+        const tail = [];
+        for (const line of lines) {
+            const m = RE_DOCKER_TS.exec(line);
+            if (m) tail.push(line.slice(m[0].length));
+        }
+        if (!tail.length) return null;
+        return { endMs: Date.parse(this.maxKey.slice(0, 23) + 'Z'), tail: tail.slice(-20) };
+    }
+
+    write(batch) {
+        const data = batch.map((x) => x.line + '\n').join('');
+        fs.writeSync(this.fd, data);
+        return Buffer.byteLength(data);
+    }
+
+    /** Download everything docker has that the cache doesn't (the full log on first launch). */
+    async sync() {
+        const D = this.an.docker;
+        const size = this.prepareCache();
+        const label = `docker container "${this.opts.docker}"${D.where !== 'local' ? ' on ' + D.where : ''}`;
+        if (!size) {
+            D.startedFresh = true;
+            this.info(` * First launch for ${label}: downloading its full log to ${this.cache}`);
+            this.info('   This can take a while for a container that has been running for a long time...');
+        } else {
+            this.info(` * Docker cache ${this.cache}: ${fmtBytes(size)}, fetching lines newer than ${this.maxKey}Z from ${label}`);
+        }
+        let lines = 0, bytes = 0;
+        const t0 = Date.now();
+        if (/^ssh:/i.test(this.opts.dockerHost || '')) this.info('   (connecting over ssh: if ssh asks for your key passphrase or password, type it here)');
+        // no progress output until lines arrive, so it can't scribble over an ssh prompt
+        const progress = setInterval(() => { if (lines) this.info(`   ... ${fmtCount(lines)} lines (${fmtBytes(bytes)}) so far`); }, 3000);
+        const r = await this.stream(false, (b) => { bytes += this.write(b); lines += b.length; });
+        clearInterval(progress);
+        D.downloaded = lines;
+        if (r.error) {
+            D.error = r.error;
+            this.info(` * Docker: ${r.error}${size ? ' (using the cached log)' : ''}`);
+        } else {
+            this.info(` * Docker: ${fmtCount(lines)} new lines (${fmtBytes(bytes)}) in ${((Date.now() - t0) / 1000).toFixed(1)}s`);
+        }
+    }
+
+    /** Follow the log from the newest cached line; reconnects when the container stops or restarts. */
+    follow() {
+        const D = this.an.docker;
+        const loop = async () => {
+            const t0 = Date.now();
+            const r = await this.stream(true, (b) => {
+                this.exclusive(() => {
+                    const bytes = this.write(b);
+                    this.an.appendDocker(b.map((x) => x.line), bytes);
+                    D.updated = Date.now();
+                    D.version++;
+                });
+            });
+            D.connected = false;
+            D.error = r.error || 'log stream ended (container stopped or restarting?), reconnecting';
+            if (Date.now() - t0 > 10000) D.reconnects++;
+            setTimeout(loop, 5000);
+        };
+        D.error = null;
+        loop();
+    }
+
+    stop() {
+        if (this.proc) try { this.proc.kill(); } catch (e) { /* gone */ }
+    }
+}
+
+function dockerMeta(an) {
+    const D = an.docker;
+    if (!D) return null;
+    return { container: D.container, where: D.where, cache: D.cache, connected: D.connected, error: D.connected ? null : D.error, updated: D.updated, version: D.version, reconnects: D.reconnects, downloaded: D.downloaded };
+}
+
+/** Changes whenever a streaming source got new lines (the UI uses it to refresh). */
+function streamVersion(an) {
+    if (!an.live && !an.docker) return null;
+    return `${an.live ? an.live.version : 0}:${an.docker ? an.docker.version : 0}`;
 }
 
 // ---------------------------------------------------------------- web server
@@ -1203,6 +1559,7 @@ function startServer(an, opts, live, exclusive, getParsing) {
                 await getParsing();
                 const rep = an.report(Analyzer.parseFilter(q));
                 rep.meta.live = liveMeta(an);
+                rep.meta.docker = dockerMeta(an);
                 return json(res, 200, rep);
             }
             if (u.pathname === '/api/search') {
@@ -1219,9 +1576,9 @@ function startServer(an, opts, live, exclusive, getParsing) {
                 return json(res, 200, await an.context(parseInt(q.get('f'), 10), parseInt(q.get('ln'), 10), n));
             }
             if (u.pathname === '/api/live') {
-                if (!live) return json(res, 200, { live: null });
+                if (!live) return json(res, 200, { live: null, docker: dockerMeta(an) });
                 const stats = await live.stats();
-                return json(res, 200, { live: liveMeta(an), stats });
+                return json(res, 200, { live: liveMeta(an), docker: dockerMeta(an), stats });
             }
             if (u.pathname === '/api/files') {
                 await getParsing();
@@ -1229,7 +1586,7 @@ function startServer(an, opts, live, exclusive, getParsing) {
             }
             if (u.pathname === '/api/reload' && req.method === 'POST') {
                 await getParsing();
-                const liveVersion = an.live ? an.live.version : null;
+                const liveVersion = streamVersion(an);
                 if (q.get('ifChanged') === '1' && !an.changed()) return json(res, 200, { reloaded: false, liveVersion });
                 await reparse();
                 return json(res, 200, { reloaded: true, liveVersion });
@@ -1305,6 +1662,9 @@ async function main() {
     const exclusive = (fn) => (parsing = parsing.then(fn).catch((e) => console.error('Analyzer error:', e)));
     const getParsing = () => parsing;
 
+    let docker = null;
+    if (opts.docker) docker = new DockerSource(an, opts, exclusive, info);
+
     let live = null;
     if (opts.live) {
         let u;
@@ -1316,27 +1676,42 @@ async function main() {
         if (opts.insecure) info(' * WARNING: --insecure disables TLS certificate checks; prefer --ca <minisrv cert.pem>.');
         live = new LiveSource(an, opts, exclusive);
     }
-    if (!opts.files.length && !live && !opts.json) info(' * No log files given; upload one from the web UI.');
+    if (!opts.files.length && !live && !docker && !opts.json) info(' * No log files given; upload one from the web UI.');
 
+    if (docker) {
+        try {
+            await docker.sync();
+        } catch (e) {
+            die(`Docker cache ${docker.cache}: ${e.message}`);
+        }
+    }
+    if (docker && live) live.overlap = docker.overlapWindow();
     await exclusive(() => an.parseAll());
+    if (docker && !live && !opts.json) {
+        docker.follow();
+        if (/^ssh:/i.test(opts.dockerHost || '')) info(' * Following the log over ssh: this needs a key without a passphrase or ssh-agent. Add --live to get new lines from the admin API instead.');
+    }
     if (live) {
         await live.start();
         const L = an.live;
         if (L.error) info(` * Live source ${L.url}: ${L.error} (will keep retrying)`);
         else info(` * Live source ${L.url}: connected, ${fmtCount(L.lines.length)} buffered lines received`);
         if (L.warning) info(' * ' + L.warning);
+        if (docker) info(` * Log history comes from docker, new lines from the admin API (${fmtCount(L.skipped)} lines both had were dropped)`);
+        else if (L.firstSeq > 1) info(` * The admin API only had the newest ${fmtCount(L.lines.length)} lines; ${fmtCount(L.firstSeq - 1)} older lines were already gone. Use --docker <container> for the full history.`);
     }
     if (opts.json) {
-        if (!opts.files.length && !live) die('--json needs at least one log file or --live');
+        if (!opts.files.length && !live && !docker) die('--json needs at least one log file, --live or --docker');
         await getParsing();
         const rep = an.report(Analyzer.parseFilter(new URLSearchParams()));
         rep.meta.live = liveMeta(an);
+        rep.meta.docker = dockerMeta(an);
         if (live) rep.live = { stats: await live.stats() };
         process.stdout.write(JSON.stringify(rep, null, 2) + '\n');
         process.exit(0);
     }
     const server = await startServer(an, opts, live, exclusive, getParsing);
-    installShutdown(server);
+    installShutdown(server, () => { if (docker) docker.stop(); });
 }
 
 /**
@@ -1344,11 +1719,12 @@ async function main() {
  * interactive console, also watch for the raw Ctrl+C byte (some Windows terminals deliver it as input
  * instead of a signal). Open browser keep-alive connections never hold the process open.
  */
-function installShutdown(server) {
+function installShutdown(server, beforeExit) {
     let stopping = false;
     const shutdown = (why) => {
         if (stopping) process.exit(130); // second Ctrl+C: don't wait for anything
         stopping = true;
+        try { if (beforeExit) beforeExit(); } catch (e) { /* ignore */ }
         console.log(`\n * ${why}, shutting down...`);
         if (process.stdin.isTTY && process.stdin.setRawMode) {
             try { process.stdin.setRawMode(false); } catch (e) { /* ignore */ }
@@ -1379,8 +1755,15 @@ function installShutdown(server) {
 
 function fmtCount(n) { return Number(n).toLocaleString(); }
 
+function fmtBytes(n) {
+    const u = ['B', 'KB', 'MB', 'GB', 'TB'];
+    let i = 0;
+    while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
+    return (i ? n.toFixed(1) : String(n)) + ' ' + u[i];
+}
+
 if (require.main === module) {
     main().catch((e) => { console.error(e); process.exit(1); });
 }
 
-module.exports = { Analyzer, splitPrefix, checkUrl, signature, main };
+module.exports = { Analyzer, splitPrefix, checkUrl, signature, dockerKey, main };

@@ -342,7 +342,7 @@ function saveHash() {
   const p = filterParams();
   p.set('tab', S.tab);
   if (S.filter.quick && S.filter.quick !== 'custom') { p.set('quick', S.filter.quick); p.delete('from'); p.delete('to'); }
-  history.replaceState(null, '', '#' + p.toString());
+  history.replaceState(history.state, '', '#' + p.toString()); // keep a saved scroll position (see setFilter)
 }
 function loadHash() {
   const p = new URLSearchParams(location.hash.slice(1));
@@ -381,11 +381,23 @@ function applyQuick() {
   S.filter.to = meta.maxT;
   S.filter.from = meta.maxT - Number(q);
 }
+// Click-to-filter (IPs, SSIDs, URLs, timeline...) adds a history entry, so the browser's Back button
+// returns to the previous filter, tab and scroll position instead of leaving the page.
 function setFilter(patch) {
+  history.replaceState({ scroll: scrollY }, '', location.hash); // remember where we were on the current entry
+  history.pushState(null, '', location.hash);                    // load() -> saveHash() fills in the new filter
   Object.assign(S.filter, patch);
   syncFilterInputs();
   load();
 }
+addEventListener('popstate', async (e) => {
+  hideTip();
+  loadHash();
+  syncFilterInputs();
+  $$('#tabs button').forEach((b) => b.classList.toggle('active', b.dataset.tab === S.tab));
+  await load();
+  if (e.state && e.state.scroll != null) scrollTo(0, e.state.scroll);
+});
 
 // ------------------------------------------------------------------ data
 let loadSeq = 0;
@@ -418,11 +430,11 @@ function renderChrome() {
   const R = S.R, meta = R.meta;
   // files
   const files = $('#files');
-  files.replaceChildren(...meta.files.map((f) => f.live ? liveChip(f, meta.live) : h('span', { class: 'chip', title: f.path },
+  files.replaceChildren(...meta.files.map((f) => f.live ? liveChip(f, meta.live) : f.docker ? dockerChip(f, meta.docker) : h('span', { class: 'chip', title: f.path },
     f.name, h('span', { class: 'meta' }, f.error ? '⚠ ' + f.error : `${fmtN(f.lines)} lines · ${fmtBytes(f.size)}`),
     h('button', { class: 'x', title: 'Remove from analysis' + (f.uploaded ? ' (deletes uploaded copy)' : ''), onclick: () => removeFile(f.idx) }, '×'))));
-  $('#liveTabBtn').classList.toggle('hidden', !meta.live);
-  if (meta.live && !S.liveAutoSet) { S.liveAutoSet = true; $('#autoRefresh').checked = true; setAutoRefresh(true); }
+  $('#liveTabBtn').classList.toggle('hidden', !meta.live && !meta.docker);
+  if ((meta.live || meta.docker) && !S.liveAutoSet) { S.liveAutoSet = true; $('#autoRefresh').checked = true; setAutoRefresh(true); }
   if (!meta.files.length) files.append(h('span', { class: 'muted' }, 'No log loaded — add or drop a minisrv log file.'));
   // runs select
   const sel = $('#fRun'), cur = S.filter.run;
@@ -454,6 +466,14 @@ function liveChip(f, L) {
   return h('span', { class: 'chip', title: L ? L.url : f.path, style: 'padding-right:10px' },
     sevIcon(ok ? 0 : 4), f.name,
     h('span', { class: 'meta' }, ok ? `${fmtN(f.lines)} lines${L.updated ? ' · updated ' + new Date(L.updated).toLocaleTimeString() : ''}` : 'disconnected: ' + ((L && L.error) || 'unknown')));
+}
+
+function dockerChip(f, D) {
+  const ok = D && D.connected;
+  return h('span', { class: 'chip', title: D ? `${D.where} · cache ${D.cache}` : f.path, style: 'padding-right:10px' },
+    sevIcon(ok ? 0 : 3), f.name,
+    h('span', { class: 'meta' }, `${fmtN(f.lines)} lines · ${fmtBytes(f.size)}` +
+      (ok ? (D.updated ? ' · updated ' + new Date(D.updated).toLocaleTimeString() : ' · following') : ' · not following: ' + ((D && D.error) || 'starting'))));
 }
 
 function render() {
@@ -679,7 +699,8 @@ function renderPages() {
   const seg = h('span', { class: 'segs' }, [['page', 'By page'], ['service', 'By service']].map(([k, l]) =>
     h('button', { class: S.pagesGroup === k ? 'on' : '', onclick: () => { S.pagesGroup = k; render(); } }, l)));
   const card = h('div', { class: 'card' }, h('h2', null, 'Hot pages',
-    h('span', { class: 'sub' }, S.filter.hack ? 'including hack-flagged requests' : 'hack-flagged requests excluded (toggle in filter bar)'), h('span', { class: 'right' }, seg)));
+    h('span', { class: 'sub' }, (S.filter.hack ? 'including hack-flagged requests' : 'hack-flagged requests excluded (toggle in filter bar)') +
+      (R.meta.adminApiHidden ? ` · ${fmtN(R.meta.adminApiHidden)} successful /admin/api polls not counted` : '')), h('span', { class: 'right' }, seg)));
   if (S.pagesGroup === 'service') {
     const tot = R.services.reduce((a, p) => a + p.hits, 0);
     card.append(table([
@@ -894,12 +915,14 @@ async function refreshLive(box) {
   if (S.tab !== 'live') return;
   const out = [];
   const L = r.live, st = r.stats;
-  if (!L) out.push(h('div', { class: 'card' }, 'No live source. Start the analyzer with --live https://host:port/admin/api.'));
+  if (r.docker && r.docker.error) out.push(h('div', { class: 'note' }, sevIcon(3), ' Docker log stream: ' + r.docker.error));
+  if (!L) out.push(h('div', { class: 'card' }, r.docker ? 'Log lines come from docker. Add --live https://host:port/admin/api for server stats and sessions.' : 'No live source. Start the analyzer with --live https://host:port/admin/api.'));
   else {
     if (L.error) out.push(h('div', { class: 'note' }, sevIcon(4), ' Log stream: ' + L.error));
     if (L.warning) out.push(h('div', { class: 'note' }, L.warning));
     if (L.statsError) out.push(h('div', { class: 'note' }, 'Stats: ' + L.statsError));
     if (L.gaps) out.push(h('div', { class: 'note' }, `The server's log buffer rolled over ${L.gaps} time(s) before the analyzer caught up; some lines were missed. Raise pc_admin.api.log_buffer_lines or lower --poll.`));
+    if (L.firstSeq > 1 && !r.docker) out.push(h('div', { class: 'note' }, `The admin API only keeps the newest lines: ${fmtN(L.firstSeq - 1)} older lines from this server run were already gone when the analyzer connected. Start it with --docker <container> to analyze the full log.`));
   }
   if (st) {
     const memPct = st.system_memory.total ? (1 - st.system_memory.free / st.system_memory.total) * 100 : null;
@@ -1044,7 +1067,7 @@ let autoTimer = null, lastLiveVersion = null;
 function setAutoRefresh(on) {
   clearInterval(autoTimer);
   if (!on) return;
-  const live = S.R && S.R.meta.live;
+  const live = S.R && (S.R.meta.live || S.R.meta.docker);
   autoTimer = setInterval(async () => {
     try {
       const r = await (await fetch('/api/reload?ifChanged=1', { method: 'POST' })).json();

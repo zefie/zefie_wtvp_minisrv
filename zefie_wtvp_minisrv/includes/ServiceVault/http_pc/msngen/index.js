@@ -33,7 +33,7 @@ var INSTALLER_FILE = "HackTV-Messenger-Setup.exe";
 // Known-good md5 of the stock installer template. The download is
 // refused if the unpacked .exe does not match. (Rebuild the template
 // with makensis -> update this.)
-var INSTALLER_MD5 = "f1a5b0ece39b7dc5d3fe62eb10d10b76";
+var INSTALLER_MD5 = "3e6b3ea9179b24a7123c55ff2c2a9026";
 
 // Server drop-down: option value -> { name, host }.
 // host: null means "custom": the address comes from the custom_host
@@ -72,23 +72,6 @@ function sanitizeHost(host) {
     if (host.charAt(0) === "." || host.charAt(0) === "-") return null;
     if (host.charAt(host.length - 1) === "." || host.charAt(host.length - 1) === "-") return null;
     return host;
-}
-
-// Which server the form starts on: the entry whose host matches this
-// minisrv's service_ip, otherwise the custom entry pre-filled with
-// service_ip. Returns { key, custom_host }.
-function pickDefaultServer() {
-    var service_ip = String(minisrv_config.config.service_ip || "").trim();
-    var custom_key = null;
-    var keys = Object.keys(servers);
-    for (var i = 0; i < keys.length; i++) {
-        var srv = servers[keys[i]];
-        if (srv.host && srv.host === service_ip) return { key: keys[i], custom_host: "" };
-        if (!srv.host && custom_key === null) custom_key = keys[i];
-    }
-    // sanitizeHost only lets [A-Za-z0-9.-] through, so the value is safe to put in the HTML
-    if (custom_key !== null) return { key: custom_key, custom_host: sanitizeHost(service_ip) || "" };
-    return { key: keys[0], custom_host: "" };
 }
 
 // The 64-byte config trailer: magic + host padded with spaces
@@ -149,9 +132,6 @@ function buildInstallerDownload(query) {
    The page is cut into fixed pieces (PAGE_*) with the server options
    built in between.
    ==================================================================== */
-
-// Pre-selected server (and custom address) based on service_ip
-var default_server = pickDefaultServer();
 
 // --- fixed piece 1: <head>, scripts, form down to the Server <select> ---
 var PAGE_TOP = `<html>
@@ -214,7 +194,7 @@ The installer comes pre-pointed at it, no registry editing needed.</em>
 </tr>
 <tr id="custom_host_row" style="display:none;">
 <td><strong>Server Address:</strong></td>
-<td><input name="custom_host" id="custom_host" maxlength="56" value="${default_server.custom_host}" placeholder="e.g. 203.0.113.9 or messenger.example.com"><br>
+<td><input name="custom_host" id="custom_host" maxlength="56" placeholder="e.g. 203.0.113.9 or messenger.example.com"><br>
 <em>The IP address or hostname of your Messenger server<br>
 (the one running minisrv with WTVMessenger, port 1863).</em>
 </td>
@@ -248,13 +228,15 @@ then <strong>Run anyway</strong>.</em>
 </html>`;
 
 // The <option>s inside the Server <select> (one per entry in `servers`;
-// the default_server entry is pre-selected, custom entries get data-custom="1")
+// the first one is pre-selected, custom entries get data-custom="1")
 function buildServerOptions() {
     var options = "";
+    var first = true;
     Object.keys(servers).forEach((k) => {
         var srv = servers[k];
         var label = srv.host ? (srv.name + " (" + srv.host + ")") : (srv.name + "...");
-        options += `<option value="${k}"${srv.host ? "" : ' data-custom="1"'}${k === default_server.key ? " selected" : ""}>${label}</option>\n`;
+        options += `<option value="${k}"${srv.host ? "" : ' data-custom="1"'}${first ? " selected" : ""}>${label}</option>\n`;
+        first = false;
     });
     return options;
 }
