@@ -1,3 +1,94 @@
+// --- Username availability cache (added 2026-12-06) ---
+// checkUsernameAvailable() used to read + JSON-parse every account file
+// on every call (twice per registration), which gets slower as accounts
+// pile up. The username set and the reserved-names list are now cached
+// in memory and rebuilt only when the accounts directory (or a reserved
+// names file) changes, with a TTL as a backstop. Service scripts run
+// with the main process's require, so this module-level state persists
+// for the life of the minisrv process.
+let _wtvr_username_cache = null;   // { rootDir, fingerprint, builtAt, names:Set }
+let _wtvr_reserved_cache = null;   // { fingerprint, names:[] }
+const _WTVR_CACHE_TTL_MS = 5 * 60 * 1000;
+
+function _wtvr_dir_fingerprint(fs, path, rootDir) {
+    // Cheap change detector: entry names + mtimes of the root dir and its
+    // immediate subdirectories. A new account (new subdir, or a new file
+    // inside one) changes the fingerprint. No file contents are read.
+    try {
+        const entries = fs.readdirSync(rootDir);
+        const parts = [];
+        entries.forEach(function (entry) {
+            try {
+                const st = fs.statSync(rootDir + path.sep + entry);
+                parts.push(entry + ":" + st.mtimeMs);
+            } catch (e) { /* entry vanished mid-scan; ignore */ }
+        });
+        return parts.join("|");
+    } catch (e) {
+        return null;
+    }
+}
+
+function _wtvr_build_username_set(fs, path, rootDir) {
+    const names = new Set();
+    const walk = function (dir) {
+        let entries;
+        try { entries = fs.readdirSync(dir); } catch (e) { return; }
+        entries.forEach(function (file) {
+            const full = dir + path.sep + file;
+            let st;
+            try { st = fs.lstatSync(full); } catch (e) { return; }
+            if (st.isDirectory()) { walk(full); return; }
+            if (!file.match(/user.*\.json/ig)) return;
+            try {
+                const data = JSON.parse(fs.readFileSync(full, 'Utf8'));
+                if (data.subscriber_username) names.add(String(data.subscriber_username).toLowerCase());
+            } catch (e) {
+                console.error(" # Error parsing Session Data JSON", full, e);
+            }
+        });
+    };
+    walk(rootDir);
+    return names;
+}
+
+function _wtvr_get_username_set(fs, path, rootDir) {
+    const now = Date.now();
+    const fingerprint = _wtvr_dir_fingerprint(fs, path, rootDir);
+    if (_wtvr_username_cache &&
+        _wtvr_username_cache.rootDir === rootDir &&
+        _wtvr_username_cache.fingerprint === fingerprint &&
+        (now - _wtvr_username_cache.builtAt) < _WTVR_CACHE_TTL_MS) {
+        return _wtvr_username_cache.names;
+    }
+    const names = _wtvr_build_username_set(fs, path, rootDir);
+    _wtvr_username_cache = { rootDir: rootDir, fingerprint: fingerprint, builtAt: now, names: names };
+    return names;
+}
+
+function _wtvr_get_reserved_names(fs, files) {
+    const parts = [];
+    files.forEach(function (v) {
+        try { parts.push(v + ":" + fs.statSync(v).mtimeMs); }
+        catch (e) { parts.push(v + ":missing"); }
+    });
+    const fingerprint = parts.join("|");
+    if (_wtvr_reserved_cache && _wtvr_reserved_cache.fingerprint === fingerprint) {
+        return _wtvr_reserved_cache.names;
+    }
+    const names = [];
+    files.forEach(function (v) {
+        try {
+            const json = JSON.parse(fs.readFileSync(v));
+            json.forEach(function (n) { names.push(n); });
+        } catch (e) {
+            console.error(" # Error reading reserved names file", v, e);
+        }
+    });
+    _wtvr_reserved_cache = { fingerprint: fingerprint, names: names };
+    return names;
+}
+
 class WTVRegister {
 
     fs = require('fs');
@@ -62,51 +153,43 @@ class WTVRegister {
      */
     checkUsernameAvailable(username, directory = null) {
         const self = this;
-        let return_val = false;
-        // returns the user's ssid, and user_id and userid in an array if true, false if not
+        const uname = String(username || "").toLowerCase();
 
-        // check against reserved name list
+        // check against reserved name list (cached)
         if (this.minisrv_config.config.user_accounts.reserved_names_files) {
-            const reserved_names = []
-            this.minisrv_config.config.user_accounts.reserved_names_files.forEach(function (v) {
-                const data = self.fs.readFileSync(v);
-                const json = JSON.parse(data);
-                json.forEach(function (v) {
-                    reserved_names.push(v);
-                });
-            });
-
-            Object.keys(reserved_names).forEach((k) => {
-                const regex = new RegExp("^"+reserved_names[k]+"$", 'i');
-                if (username.match(regex)) return_val = true;
-            })
+            const reserved_names = _wtvr_get_reserved_names(this.fs, this.minisrv_config.config.user_accounts.reserved_names_files);
+            for (let i = 0; i < reserved_names.length; i++) {
+                const regex = new RegExp("^" + reserved_names[i] + "$", 'i');
+                if (username && username.match(regex)) return false;
+            }
         }
-
-        if (return_val) return !return_val;
 
         // check against user accounts
-        directory = (directory) ? directory : this.session_store_dir + this.path.sep + "accounts";
-
-        if (this.fs.existsSync(directory)) {
-            this.fs.readdirSync(directory).forEach(file => {
-                if (self.fs.lstatSync(directory + self.path.sep + file).isDirectory() && !return_val) {
-                    return_val = !self.checkUsernameAvailable(username, directory + self.path.sep + file);
-                }
-                if (!file.match(/user.*\.json/ig)) return;
-                try {
-                    const temp_session_data_file = self.fs.readFileSync(directory + self.path.sep + file, 'Utf8');
-                    const temp_session_data = JSON.parse(temp_session_data_file);
-                    if (temp_session_data.subscriber_username) {
-                        if (temp_session_data.subscriber_username.toLowerCase() === username.toLowerCase()) {
-                            return_val = true;
-                        }
+        if (directory) {
+            // Explicit directory: direct scan, no cache (original behavior).
+            let taken = false;
+            const scan = function (dir) {
+                if (taken || !self.fs.existsSync(dir)) return;
+                self.fs.readdirSync(dir).forEach(file => {
+                    if (taken) return;
+                    const full = dir + self.path.sep + file;
+                    if (self.fs.lstatSync(full).isDirectory()) { scan(full); return; }
+                    if (!file.match(/user.*\.json/ig)) return;
+                    try {
+                        const data = JSON.parse(self.fs.readFileSync(full, 'Utf8'));
+                        if (data.subscriber_username && String(data.subscriber_username).toLowerCase() === uname) taken = true;
+                    } catch (e) {
+                        console.error(" # Error parsing Session Data JSON", full, e);
                     }
-                } catch (e) {
-                    console.error(" # Error parsing Session Data JSON", directory + self.path.sep + file, e);
-                }
-            });
+                });
+            };
+            scan(directory);
+            return !taken;
         }
-        return !return_val;
+
+        const rootDir = this.session_store_dir + this.path.sep + "accounts";
+        const names = _wtvr_get_username_set(this.fs, this.path, rootDir);
+        return !names.has(uname);
     }
 
 
