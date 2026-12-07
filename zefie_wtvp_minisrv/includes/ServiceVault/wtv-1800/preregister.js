@@ -54,7 +54,7 @@ if (session_data.data_store.wtvsec_login) {
 	let template = null;
 	const template_preprocessor = {};
 	let bf0app_update = false;
-	const romtype = session_data.get("wtv-client-rom-type");
+	const romtype = session_data.get("wtv-client-rom-type") || "";
 	const bootrom = parseInt(session_data.get("wtv-client-bootrom-version"));
 	let send_tellyscript = (minisrv_config.services[service_name].send_tellyscripts && !request_headers.query.relogin && !bootrom !== 0);
 	const wtv_script_id = parseInt(session_data.get("wtv-script-id"));
@@ -79,9 +79,17 @@ if (session_data.data_store.wtvsec_login) {
 			if (session_data.get("wtv-open-access")) file_path = wtvshared.getServiceDep("/wtv-1800/tellyscripts/LC2/LC2_OpenISP_56k.tok", true);
 			else file_path = wtvshared.getServiceDep("/wtv-1800/tellyscripts/LC2/LC2_WTV_18006138199.tok", true);
 			*/
-			template = wtvshared.getServiceDep("/wtv-1800/tellyscripts/base.template.tsf")
-			if (session_data.get("wtv-open-access")) template += wtvshared.getServiceDep("/wtv-1800/tellyscripts/LC2/LC2.openisp.template.tsf");
-			else template += wtvshared.getServiceDep("/wtv-1800/tellyscripts/LC2/LC2.normal.template.tsf");
+			if (wtvshared.isMiniBrowser(session_data)) {
+				// I think we need an older template
+				//template = wtvshared.getServiceDep("/wtv-1800/tellyscripts/base.template.tsf")
+				//if (session_data.get("wtv-open-access")) template += wtvshared.getServiceDep("/wtv-1800/tellyscripts/LC2/LC2.openisp.template.tsf");
+				//else template += wtvshared.getServiceDep("/wtv-1800/tellyscripts/LC2/LC2.normal.template.tsf");
+				send_tellyscript = false;
+			} else {
+				template = wtvshared.getServiceDep("/wtv-1800/tellyscripts/base.template.tsf")
+				if (session_data.get("wtv-open-access")) template += wtvshared.getServiceDep("/wtv-1800/tellyscripts/LC2/LC2.openisp.template.tsf");
+				else template += wtvshared.getServiceDep("/wtv-1800/tellyscripts/LC2/LC2.normal.template.tsf");
+			}
 		} else {
 			switch (romtype) {
 				case "US-LC2-disk-0MB-8MB":
@@ -95,9 +103,17 @@ if (session_data.data_store.wtvsec_login) {
 					if (session_data.get("wtv-open-access")) file_path = wtvshared.getServiceDep("/wtv-1800/tellyscripts/LC2/LC2_OpenISP_56k.tok", true);
 					else file_path = wtvshared.getServiceDep("/wtv-1800/tellyscripts/LC2/LC2_WTV_18006138199.tok", true);
 					*/
-					template = wtvshared.getServiceDep("/wtv-1800/tellyscripts/base.template.tsf")
-					if (session_data.get("wtv-open-access")) template += wtvshared.getServiceDep("/wtv-1800/tellyscripts/LC2/LC2.openisp.template.tsf");
-					else template += wtvshared.getServiceDep("/wtv-1800/tellyscripts/LC2/LC2.normal.template.tsf");
+					if (wtvshared.isMiniBrowser(session_data)) {
+						// I think we need an older template
+						//template = wtvshared.getServiceDep("/wtv-1800/tellyscripts/base.template.tsf")
+						//if (session_data.get("wtv-open-access")) template += wtvshared.getServiceDep("/wtv-1800/tellyscripts/LC2/LC2.openisp.template.tsf");
+						//else template += wtvshared.getServiceDep("/wtv-1800/tellyscripts/LC2/LC2.normal.template.tsf");
+						send_tellyscript = false;
+					} else {
+						template = wtvshared.getServiceDep("/wtv-1800/tellyscripts/base.template.tsf")
+						if (session_data.get("wtv-open-access")) template += wtvshared.getServiceDep("/wtv-1800/tellyscripts/LC2/LC2.openisp.template.tsf");
+						else template += wtvshared.getServiceDep("/wtv-1800/tellyscripts/LC2/LC2.normal.template.tsf");
+					}
 					break;
 
 				case "US-DTV-disk-0MB-32MB-softmodem-CPU5230":
