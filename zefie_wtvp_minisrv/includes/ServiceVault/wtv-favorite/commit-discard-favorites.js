@@ -3,7 +3,9 @@ let errpage;
 
 const query = request_headers.query
 
-const discardAll = request_headers.query.DiscardAll
+const discardAllRaw = request_headers.query.DiscardAll
+// Duplicate query keys arrive as an array (minisrv parser); take the first.
+const discardAll = Array.isArray(discardAllRaw) ? discardAllRaw[0] : discardAllRaw
 let strName;
 
 if (discardAll !== "Discard All")
@@ -36,7 +38,7 @@ Location: wtv-favorite:/serve-browser?favorite_folder_name=${folder}`
 			if (discardAll === "Discard All")
 			{
 				message = `Are you sure you want to discard all favorites in this folder?`;
-				removeurl = request_headers.request_url + "&confirm_remove=true&DiscardAll=Discard All";
+				removeurl = request_headers.request_url + "&confirm_remove=true";
 			} else {
 				message = `Are you sure you want to discard <b>${favorite.title}</b>?`;
 				removeurl = request_headers.request_url + "&confirm_remove=true";
