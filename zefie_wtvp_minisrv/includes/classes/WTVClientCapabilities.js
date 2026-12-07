@@ -102,6 +102,7 @@ class WTVClientCapabilities {
 			['client-can-do-atrac3', 'Can play ATRAC3'],
 			['client-can-do-atrac3plus', 'Can play ATRAC3+'],
 			['client-is-ps3', 'Is a PS3 Client'],
+			['client-has-ansi-terminal', 'Has Terminal Support'],
         ];
 
         this.capabilities_table = capabilities_table;

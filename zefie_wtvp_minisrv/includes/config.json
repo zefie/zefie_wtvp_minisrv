@@ -88,8 +88,8 @@
       "api": {
         // realtime JSON admin API at /admin/api on the pc_services port (live source for tools/log_analyzer.js --live)
         "enabled": false,
-        "api_key": "", // required, at least 24 characters. Generate one with: openssl rand -base64 32
-        "require_https": true, // refuse plain HTTP unless the client is localhost (enable pc_services use_https)
+        "api_key": "changemebeforeenabling!", // required, at least 24 characters. Generate one with: openssl rand -base64 32
+        "require_https": true, // refuse plain HTTP unless the client is localhost (enable pc_services use_https or use reverse proxy with HTTPS)
         "log_buffer_lines": 20000, // recent console lines kept in memory for streaming
         "max_failures": 5, // failed API key attempts per IP before lockout
         "lockout_minutes": 15
