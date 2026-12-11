@@ -28,11 +28,22 @@ if (!intro_seen && !request_headers.query.intro_seen) {
                 'noback': true,
             }).getURL();
 
+            const mailbox_query_names = ["inbox", "sent", "mbox", "trash"];
+            const current_mailbox = session_data.mailstore.getMessageMailboxID(messageid);
+            const return_list = "wtv-mail:/listmail?mailbox_name=" + (mailbox_query_names[current_mailbox] || "inbox");
             if (request_headers.query.message_delete) {
                 session_data.mailstore.deleteMessage(messageid);
                 headers = `300 OK
 wtv-expire-all: wtv-mail:/listmail
-Location: wtv-mail:/listmail`;
+Location: ${return_list}`;
+            } else if (request_headers.query.message_move) {
+                // Save to storage: message_move=mbox (original) or Saved
+                const dest_mailbox = session_data.mailstore.getMailboxByName(request_headers.query.message_move);
+                if (dest_mailbox !== false && dest_mailbox !== current_mailbox)
+                    session_data.mailstore.moveMailMessage(messageid, dest_mailbox);
+                headers = `300 OK
+wtv-expire-all: wtv-mail:/listmail
+Location: ${return_list}`;
             } else {
 
                 headers = `200 OK
@@ -50,11 +61,11 @@ Content-type: text/html`;
                 if (typeof message.subject === "object" && message.subject) message.subject = wtvshared.decodeBufferText(message.subject);
                 data = `<wtvnoscript>
 <sendpanel
-action	= "wtv-mail:/sendmail?message_forward_id=14&mailbox_name=inbox"
+action	= "wtv-mail:/sendmail?message_forward_id=${messageid}&mailbox_name=${mailbox_query_names[current_mailbox]}"
 message	= "Forward this message to someone else."
 label	= "Forward">
 <savepanel
-action	= "client:showsplash?image=wtv-mail:/ROMCache/OpenMailbox3.gif&message=Saving%20to%20storage&showpage=true&action=wtv-mail:/readmail%3Fmailbox_name%3Dinbox%26message_move%3Dmbox%26message_id%3D14%26selected%3Dsave"
+action	= "client:showsplash?image=wtv-mail:/content/images/OpenMailbox3.gif&message=Saving%20to%20storage&showpage=true&action=wtv-mail:/readmail%3Fmessage_move%3Dmbox%26message_id%3D${messageid}%26selected%3Dsave"
 message	= "Save this message with your stored mail."
 label	= "Save"
 xnocancel>
@@ -91,7 +102,7 @@ link="${message_colors.link}" vlink="${message_colors.vlink}" vspace=0 hspace=0>
 <tr>
 <td width=10 height=26>
 <td width=89 valign=middle>
-<table cellspacing=0 cellpadding=0 href="wtv-mail:/listmail?mailbox=0#id${messageid}"
+<table cellspacing=0 cellpadding=0 href="${return_list}#id${messageid}"
 >
 <tr>
 <td height=1>

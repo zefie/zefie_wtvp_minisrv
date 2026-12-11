@@ -117,6 +117,10 @@ class WTVMail {
     }
 
     getMailboxByName(mailbox_name) {
+        if (typeof mailbox_name !== "string") return false;
+        // Names used by the original WebTV mail pages
+        const aliases = { "mbox": "Saved", "storage": "Saved", "discarded": this.trashMailboxName };
+        mailbox_name = aliases[mailbox_name.toLowerCase()] || mailbox_name;
         let mailbox_id = false;
         this.mailboxes.every(function (v, k) {
             if (v.toLowerCase() === mailbox_name.toLowerCase()) {
@@ -152,7 +156,7 @@ class WTVMail {
         return this.uuid.v1();
     }
 
-    createMessage(mailboxid, from_addr, to_addr, msgbody, subject = null, from_name = null, to_name = null, signature = null,  date = null, known_sender = false, attachments = [], url = null, url_title = null, allow_html = false) {
+    createMessage(mailboxid, from_addr, to_addr, msgbody, subject = null, from_name = null, to_name = null, signature = null,  date = null, known_sender = false, attachments = [], url = null, url_title = null, allow_html = false, unread = true) {
         if (this.createMailbox(mailboxid)) {
             if (!date) date = Math.floor(Date.now() / 1000);
 
@@ -170,7 +174,7 @@ class WTVMail {
                 "body": msgbody,
                 "known_sender": known_sender,
                 "signature": signature,
-                "unread": true,
+                "unread": unread,
                 "attachments": attachments,
                 "url": url,
                 "url_title": url_title,
@@ -333,7 +337,7 @@ class WTVMail {
                 const messagelist_out = new Array();
                 Object.keys(files).forEach(function (k) {
                     const message = self.getMessage(mailboxid, files[k]);
-                    if (message) messagelist_out.push(mailboxid, message);
+                    if (message) messagelist_out.push(message);
                     else console.error(" # MailErr: reading message ID: ", files[k]);
                 })
                 return messagelist_out.filter(function (n) { return n; });
@@ -466,6 +470,10 @@ class WTVMail {
                 if (!createResult) {
                     return "There was an error creating the message in the recipient's mailbox.";
                 }
+                // Keep a copy in the sender's Sent mailbox (Storage).
+                // A failure here must not report the delivered message as unsent.
+                if (!this.createMessage(1, from_addr, to_addr, msgbody, subject, from_name, to_name, signature, null, false, attachments, url, url_title, false, false))
+                    console.error(" # MailErr: message delivered, but the Sent copy could not be created.");
             }
             else return "There was an internal error sending the message to <strong>" + to_addr + "</strong>. Please try again later";
 
@@ -521,6 +529,7 @@ class WTVMail {
     moveMailMessage(messageid, dest_mailbox_id) {
         // returns true if successful, false if failed.
         const currentMailbox = this.getMessageMailboxID(messageid);
+        if (currentMailbox === false) return false;
         // Same mailbox
         if (dest_mailbox_id === currentMailbox) return false;
 
@@ -540,12 +549,15 @@ class WTVMail {
 
         // File exists
         if (this.fs.existsSync(destMailFile)) return false;
+        if (!this.fs.existsSync(currentMailFile)) return false;
 
-        return this.fs.renameSync(currentMailFile, destMailFile);
+        this.fs.renameSync(currentMailFile, destMailFile);
+        return true;
     }
 
     deleteMessage(messageid) {
-        const currentMailbox = this.getMessageMailboxName(messageid);
+        const currentMailbox = this.getMessageMailboxID(messageid);
+        if (currentMailbox === false) return false;
         const trashMailbox = this.getMailboxByName(this.trashMailboxName);
         if (currentMailbox !== trashMailbox) {
             // if not in the trash, move it to trash
@@ -553,8 +565,10 @@ class WTVMail {
         } else {
             // if its already in the trash, delete it forever
             const currentMailFile = this.getMailboxStoreDir(trashMailbox) + this.path.sep + messageid + this.msgFileExt;
-            if (this.fs.fileExistsSync(currentMailFile))
-                return this.fs.unlink(currentMailFile);
+            if (this.fs.existsSync(currentMailFile)) {
+                this.fs.unlinkSync(currentMailFile);
+                return true;
+            }
             else
                 return false;
         }
