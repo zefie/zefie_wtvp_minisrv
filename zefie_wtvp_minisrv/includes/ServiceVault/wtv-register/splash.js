@@ -1,4 +1,4 @@
-var minisrv_service_file = true;
+const minisrv_service_file = true;
 
 headers = `200 OK
 Connection: Keep-Alive
@@ -9,7 +9,7 @@ Content-Type: text/html`
 data = `<html>
 <head>
 <display hideoptions nostatus showwhencomplete skipback clearback fontsize=medium>
-<title>HackTV Engaged...</title>
+<title>Engaging zefie...</title>
 <meta http-equiv=Refresh content="4; url=wtv-register:/register?">
 </head>
 <body bgcolor="#000000" text="#449944">
@@ -22,11 +22,13 @@ data = `<html>
 <p><br>
 <p><br>
 <table border>
+<tr><td width=150>
+Mini service
 <tr><td>
-${minisrv_config.config.service_name} Mini Service hosted by ${minisrv_config.config.service_owner}
-<tr><td>
-minisrv v${minisrv_config.version} ${(minisrv_config.config.git_commit) ? '(git ' + minisrv_config.config.git_commit + ')' : ''}
-<tr><td>Connected: &rate;
+zefie minisrv v${minisrv_config.version}`;
+if (minisrv_config.config.git_commit) data += " (git " + minisrv_config.config.git_commit + ")";
+data += `
+<tr><td>&rate;
 </table>
 </center>
 </body>
