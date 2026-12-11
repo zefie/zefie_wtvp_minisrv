@@ -1,4 +1,4 @@
-// WTVMessenger.js — MSNP3 Messenger server for minisrv (v0.3.1, with federation)
+// WTVMessenger.js — MSNP3 Messenger server for minisrv (v0.3.8, with federation)
 // Serves the Messenger client built into the WebTV app ROM (Blim),
 // so minisrv can run its own Messenger service instead of relying on Escargot.
 //
@@ -92,7 +92,7 @@ class WTVMessenger {
         this.service_config = minisrv_config.services[service_name] || {};
         this.wtvshared = wtvshared;
         this.ssid_sessions = ssid_sessions || [];
-        this.version = '0.3.1';
+        this.version = '0.3.8';
         this.debug = this.service_config.debug || false;
 
         this.port = this.service_config.port || 1863;
@@ -111,6 +111,8 @@ class WTVMessenger {
 
         // Live state
         this.online = new Map();       // email -> { socket, status, displayName }
+        this.pending_logins = new Map(); // email -> socket awaiting USR MD5 S (newest attempt wins)
+        this.ns_auth_timeout_ms = this.service_config.ns_auth_timeout_ms || 15000;
         this.sb_sessions = new Map();  // sessionId -> { id, cookie, participants: Map(email -> socket), pending: Map(email -> cookie) }
         this.next_sb_id = 1;
 
@@ -530,8 +532,12 @@ class WTVMessenger {
 
     startNotificationServer() {
         this.ns_server = net.createServer((socket) => {
+            try { socket.setKeepAlive(true, 30000); } catch (e) {}
             if (this.dropIfBlocked(socket, 'NS')) return;
             socket._msn = { email: null, challenge: null, session: null, status: null, authed: false };
+            socket.setTimeout(this.ns_auth_timeout_ms, () => {
+                if (!socket._msn.authed) { this.log('NS auth timeout, closing unauthenticated socket'); socket.destroy(); }
+            });
             this.log('NS CONNECT from', socket.remoteAddress);
             this.attachLineReader(socket, (line) => this.handleNSLine(socket, line));
             socket.on('close', () => this.handleNSDisconnect(socket));
@@ -542,6 +548,7 @@ class WTVMessenger {
 
     handleNSDisconnect(socket) {
         const st = socket._msn;
+        if (st && st.email && this.pending_logins.get(st.email) === socket) this.pending_logins.delete(st.email);
         if (st && st.email && this.online.get(st.email) && this.online.get(st.email).socket === socket) {
             this.online.delete(st.email);
             this.broadcastPresence(st.email, 'FLN');
@@ -568,6 +575,8 @@ class WTVMessenger {
     finishLogin(socket, trid) {
         const st = socket._msn;
         st.authed = true;
+        socket.setTimeout(0);
+        if (this.pending_logins.get(st.email) === socket) this.pending_logins.delete(st.email);
         st.fedReqId = null;
         const user = this.getUser(st.email);
         // If this account is already online elsewhere, kick the old connection
@@ -661,8 +670,17 @@ class WTVMessenger {
                         socket.end();
                         return;
                     }
+                    // No challenge rate limit: Viewer 2.8 reconnect spam was
+                    // a client-side disconnected-retry latch, fixed in the
+                    // Viewer. Pending-login supersede below handles stale sockets.
                     if (acct.email !== email) this.log('USR: login alias', email, '->', acct.email);
                     if (!acct.session) this.log('USR: PC login (stored account, no live session) for', acct.email);
+                    const olderPending = this.pending_logins.get(acct.email);
+                    if (olderPending && olderPending !== socket) {
+                        this.log('USR: superseding stale pending login for', acct.email);
+                        olderPending.destroy();
+                    }
+                    this.pending_logins.set(acct.email, socket);
                     st.email = acct.email; // canonical saved identity
                     st.session = acct.session; // null for PC logins
                     st.expectedPw = acct.plainPw;
@@ -696,6 +714,7 @@ class WTVMessenger {
                     st.expectedPw = null;
                     st.challenge = null; // one response per challenge
                     if (!expected || !this.safeEqual((parts[4] || '').toLowerCase(), expected)) {
+                        if (this.pending_logins.get(st.email) === socket) this.pending_logins.delete(st.email);
                         this.log('USR: MD5 mismatch for', st.email);
                         this.send(socket, `911 ${trid}`);
                         socket.end();
@@ -876,7 +895,7 @@ class WTVMessenger {
                 break;
 
             case 'PNG':
-                this.send(socket, `QNG ${trid}`);
+                this.send(socket, 'QNG 60'); // PNG has no TrID; QNG carries ping interval seconds
                 break;
 
             case 'XFR': {
