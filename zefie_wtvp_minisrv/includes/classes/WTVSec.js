@@ -337,6 +337,10 @@ class WTVSec {
             data = this.wtvshared.wordArrayToBuffer(data);
         } else if (data instanceof ArrayBuffer || typeof data === 'string') {
             data = Buffer.from(data);
+        } else if (Buffer.isBuffer(data)) {
+            // rc4-crypto XORs in place; never mutate the caller's buffer
+            // (this was scrambling mail snapshot drafts when the preview was served)
+            data = Buffer.from(data);
         }
 
         return this.RC4Session[session_id].updateFromBuffer(data);
@@ -371,6 +375,10 @@ class WTVSec {
         if (data.words) {
             data = this.wtvshared.wordArrayToBuffer(data);
         } else if (data instanceof ArrayBuffer || typeof data === 'string') {
+            data = Buffer.from(data);
+        } else if (Buffer.isBuffer(data)) {
+            // rc4-crypto XORs in place; never mutate the caller's buffer
+            // (this was scrambling mail snapshot drafts when the preview was served)
             data = Buffer.from(data);
         }
 
